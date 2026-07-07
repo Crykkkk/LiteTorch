@@ -31,7 +31,7 @@ Random
 */
 namespace random {
   extern std::random_device random_device_rng;
-  extern uint rand_seed;
+  extern std::random_device::result_type rand_seed;
   extern std::mt19937 mt19937_rng;
 
   dtype rand01(std::mt19937& rng);

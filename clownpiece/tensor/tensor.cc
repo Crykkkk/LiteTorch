@@ -1,8 +1,12 @@
+#include "meta.h"
+#include <cstddef>
+#include <memory>
 #include <pybind11/pybind11.h>
 #include <pybind11/stl.h>
 namespace py = pybind11;
 #include "tensor.h"
 #include <cmath>
+#include <stdexcept>
 #include <string>
 
 
@@ -66,50 +70,187 @@ namespace at {
     Begin your implement here !
   */
 
-  dtype& Tensor::data_at(int index) const {}
+  dtype& Tensor::data_at(int index) const {
+    // 纯空
+    if (storage_.data == nullptr) {
+      throw std::runtime_error("access to empty tensor");
+    }
+    // 标量
+    if (shape_.size() == 0) {
+      return storage_[offset_];
+    }
+    stride_t logic_stride;
+    size_t cnt = num_;
+    for (size_t i = 0; i < shape_.size(); i++) {
+      cnt /= shape_[i];
+      logic_stride.push_back(cnt);
+    }
+    shape_t coor(shape_.size(), 0);
+    for (size_t i = 0; i < shape_.size(); i++) {
+      coor[i] = (index / logic_stride[i]) % shape_[i];
+    }
+    size_t ans = offset_;
+    for (size_t i = 0; i < shape_.size(); i++) {
+      ans += coor[i] * stride_[i];
+    }
+    return storage_[ans];
+  }
+
+  // 这个实现似乎其实比较慢，可以改进
 
   /*
     constructors and assignments
   */
-  Tensor::Tensor() {}
-  Tensor::Tensor(dtype value) {}
-  Tensor::Tensor(const shape_t& shape) {}
-  Tensor::Tensor(const shape_t& shape, dtype value) {}
-  Tensor::Tensor(const shape_t& shape, std::function<dtype()> generator) {}
-  Tensor::Tensor(const shape_t& shape, const vec<dtype>& data) {}
-  Tensor::Tensor(const shape_t& shape, const stride_t& stride, int offset, Storage storage) {}
+  Tensor::Tensor() = default;
+  Tensor::Tensor(dtype value): offset_(0), shape_{}, stride_{}, num_(1) {
+    storage_ = Storage(1, value);
+  }
+  Tensor::Tensor(const shape_t& shape):offset_(0), shape_(shape), stride_{} {
+    size_t cnt = 1;
+    for (size_t i : shape) {
+      cnt *= i;
+    }
+    num_ = cnt;
+    storage_ = Storage(cnt);
 
-  Tensor::Tensor(const Tensor& other) {}
+    if (shape.size()) {
+      for (int i = 0; i <= shape.size() - 1; i++) {
+        cnt /= shape[i];
+        stride_.push_back(cnt);
+      }
+    }
+  }
+  Tensor::Tensor(const shape_t& shape, dtype value): offset_(0), shape_(shape), stride_{} {
+    size_t cnt = 1;
+    for (size_t i : shape) {
+      cnt *= i;
+    }
+    num_ = cnt;
+    storage_ = Storage(cnt, value);
+    if (shape.size()) {
+      for (int i = 0; i <= shape.size() - 1; i++) {
+        cnt /= shape[i];
+        stride_.push_back(cnt);
+      }
+    }
+  }
+  Tensor::Tensor(const shape_t& shape, std::function<dtype()> generator): offset_(0), shape_(shape), stride_{} {
+    size_t cnt = 1;
+    for (size_t i : shape) {
+      cnt *= i;
+    }
+    num_ = cnt;
+    storage_ = Storage(cnt, generator);
+    if (shape.size()) {
+      for (int i = 0; i <= shape.size() - 1; i++) {
+        cnt /= shape[i];
+        stride_.push_back(cnt);
+      }
+    }
+  }
+  Tensor::Tensor(const shape_t& shape, const vec<dtype>& data): offset_(0), shape_(shape), stride_{} {
+    size_t cnt = 1;
+    for (size_t i : shape) {
+      cnt *= i;
+    }
+    num_ = cnt;
+    if (data.size() != cnt) {
+      throw std::runtime_error("wrong data dim");
+    }
+    storage_ = Storage(data);
+    if (shape.size()) {
+      for (int i = 0; i <= shape.size() - 1; i++) {
+        cnt /= shape[i];
+        stride_.push_back(cnt);
+      }
+    }
+  }
+  Tensor::Tensor(const shape_t& shape, const stride_t& stride, int offset, Storage storage): 
+   shape_(shape), stride_(stride), offset_(offset), storage_(storage) {
+      size_t cnt = 1;
+      for (size_t i : shape) {
+        cnt *= i;
+      }
+      num_ = cnt;
+      is_con = is_contiguous_real();
+   }
 
-  Tensor& Tensor::operator=(const Tensor& other) {}
+  Tensor::Tensor(const Tensor& other) = default;
 
-  Tensor& Tensor::operator=(dtype value) {}
+  Tensor& Tensor::operator=(const Tensor& other) {
+    if (this == &other) {
+      return *this;
+    }
+    shape_ = other.shape_;
+    stride_ = other.stride_;
+    offset_ = other.offset_;
+    storage_ = other.storage_;
+    num_ = other.num_;
+    is_con = other.is_con;
+    return *this;
+  }
+
+  Tensor& Tensor::operator=(dtype value) {
+    if (shape_ != shape_t()) {
+      throw std::runtime_error("Invalid for non-scalar tensor");
+    }
+    storage_ = Storage(1, value);
+    return *this;
+  }
 
   /* 
     destructor
   */
-  Tensor::~Tensor() {}
+  Tensor::~Tensor() = default;
 
 
   /*
     convert to dtype value
     only valid for singleton tensor
   */
-  dtype Tensor::item() const {}
+  dtype Tensor::item() const {
+    if (shape_ != shape_t()) {
+      throw std::runtime_error("Invalid for non-scalar tensor");
+    }
+
+    return (data_at(0));
+  }
 
   /*
     utils
   */
 
-  int Tensor::numel() const {}
+  int Tensor::numel() const {
+    return num_;
+  }
 
-  int Tensor::dim() const {}
+  int Tensor::dim() const {
+    return shape_.size();
+  }
 
-  veci Tensor::size() const {}
+  veci Tensor::size() const {
+    return shape_;
+  }
 
-  int Tensor::size(int dim) const {}
+  int Tensor::size(int dim) const {
+    if (dim > shape_.size()) {
+      throw std::out_of_range("dim out of range");
+    }
+    return shape_[dim - 1];
+  }
 
-  bool Tensor::is_contiguous() const {}
+  bool Tensor::is_contiguous_real() const {
+    if (shape_.size() <= 1) return true;
+    bool flag = true;
+    for (int i = 0; i < shape_.size() - 1; i++) {
+      if (stride_[i] <= stride_[i + 1]) flag = false;
+    }
+    return flag;
+  }
+
+  bool Tensor::is_contiguous() const {
+    return is_con;
+  }
 
 
   /*
@@ -149,7 +290,9 @@ namespace at {
 
   Tensor operator/(const Tensor& lhs, const Tensor& rhs) {}
   
-  Tensor operator==(const Tensor& lhs, const Tensor& rhs) {}
+  Tensor operator==(const Tensor& lhs, const Tensor& rhs) {
+    return true;
+  }
 
   Tensor operator!=(const Tensor& lhs, const Tensor& rhs) {}
   Tensor operator<(const Tensor& lhs, const Tensor& rhs) {}

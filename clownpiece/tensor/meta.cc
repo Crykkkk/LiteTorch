@@ -5,7 +5,7 @@ namespace random {
 Random
 */
 std::random_device random_device_rng = std::random_device();
-uint rand_seed = random_device_rng();
+std::random_device::result_type rand_seed = random_device_rng();
 std::mt19937 mt19937_rng = std::mt19937(rand_seed);
 
 dtype rand01(std::mt19937& rng) {

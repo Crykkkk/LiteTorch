@@ -200,3 +200,5 @@ test.py
 tests/**/data/
 tests/week3/minist/data/
 tests/week4/fashion-minist/data/
+
+.clangd
