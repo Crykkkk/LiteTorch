@@ -338,15 +338,78 @@ size_t Tensor::get_offset(const shape_t& coord) const {
     subscriptor
   */
 
-  Tensor Tensor::operator[](const vec<slice_t>& slices) const {
-    
+  // Helper
+
+  size_t slice_idx(int x, size_t n) {
+      if (x < 0) {
+          x += n;
+      }
+
+      if (x < 0) {
+          return 0;
+      }
+
+      if (x > n) {
+          return n;
+      }
+
+      return x;
   }
 
-  Tensor Tensor::operator[](slice_t slice) const {}
+  Tensor Tensor::slice_h(const vec<slice_t>& slices) const {
+    if (slices.size() > dim() || slices.size() <= 0) {
+      throw std::runtime_error("Invalid slice dim");
+    }
+    shape_t new_shape = shape_;
+    size_t new_offset = offset_;
+    for (int i = 0; i < slices.size(); i++) {
+      int beg = slice_idx(slices[i].first, shape_[i]);
+      int end = slice_idx(slices[i].second, shape_[i]);
+      if (beg >= end) {
+        new_shape[i] = 0;
+      } 
+      else new_shape[i] = end - beg;
+      new_offset += beg * stride_[i];
+    }
+    return Tensor(new_shape, stride_, new_offset, storage_);
+  };
 
-  Tensor Tensor::operator[](const veci& index) const {}
+  Tensor Tensor::index_h(const veci& indices) const {
+    if (indices.size() > dim() || indices.size() == 0) {
+      throw std::runtime_error("Invalid index dim");
+    }
+    shape_t new_shape = shape_t(shape_.begin() + indices.size(), shape_.end());
+    stride_t new_stride = stride_t(stride_.begin() + indices.size(), stride_.end());
+    size_t new_offset = offset_;
+    for (int i = 0; i < indices.size(); i++) {
+      int idx = indices[i];
+      if (idx < 0) idx += shape_[i];
+      if (idx < 0) {
+        throw std::runtime_error("Invalid index");
+      }
+      if (idx >= shape_[i]) {
+        throw std::runtime_error("Invalid index");
+      }
+      new_offset += idx * stride_[i];
+    }
+    return Tensor(new_shape, new_stride, new_offset, storage_);
+  }
 
-  Tensor Tensor::operator[](int index) const {}
+  Tensor Tensor::operator[](const vec<slice_t>& slices) const {
+    return slice_h(slices);
+  }
+
+  Tensor Tensor::operator[](slice_t slice) const {
+    return slice_h({slice});
+  }
+
+  Tensor Tensor::operator[](const veci& index) const {
+    return index_h(index);
+  }
+
+  Tensor Tensor::operator[](int index) const {
+    return index_h({index});
+  }
 
   /*
     operators
@@ -356,26 +419,45 @@ size_t Tensor::get_offset(const shape_t& coord) const {
     return apply_unary_op([](dtype d) {return -d;});
   }
 
-  Tensor operator+(const Tensor& lhs, const Tensor& rhs) {}
+  Tensor operator+(const Tensor& lhs, const Tensor& rhs) {
+    return apply_binary_op([](dtype a, dtype b) { return a + b; }, lhs, rhs);
+  }
   
-  Tensor operator-(const Tensor& lhs, const Tensor& rhs) {}
-
-  Tensor operator*(const Tensor& lhs, const Tensor& rhs) {}
-
-  Tensor operator/(const Tensor& lhs, const Tensor& rhs) {}
-  
-  Tensor operator==(const Tensor& lhs, const Tensor& rhs) {
-    return true;
+  Tensor operator-(const Tensor& lhs, const Tensor& rhs) {
+    return apply_binary_op([](dtype a, dtype b) { return a - b; }, lhs, rhs);
   }
 
-  Tensor operator!=(const Tensor& lhs, const Tensor& rhs) {}
-  Tensor operator<(const Tensor& lhs, const Tensor& rhs) {}
+  Tensor operator*(const Tensor& lhs, const Tensor& rhs) {
+    return apply_binary_op([](dtype a, dtype b) { return a * b; }, lhs, rhs);
+  }
 
-  Tensor operator<=(const Tensor& lhs, const Tensor& rhs) {}
+  Tensor operator/(const Tensor& lhs, const Tensor& rhs) {
+    return apply_binary_op([](dtype a, dtype b) { return a / b; }, lhs, rhs);
+  }
+  
+  Tensor operator==(const Tensor& lhs, const Tensor& rhs) {
+    return apply_binary_op([](dtype a, dtype b) { return a == b ? 1.0f : 0.0f; }, lhs, rhs);
+  }
 
-  Tensor operator>=(const Tensor& lhs, const Tensor& rhs) {}
+  Tensor operator!=(const Tensor& lhs, const Tensor& rhs) {
+    return apply_binary_op([](dtype a, dtype b) { return a != b ? 1.0f : 0.0f; }, lhs, rhs);
+  }
 
-  Tensor operator>(const Tensor& lhs, const Tensor& rhs) {}
+  Tensor operator<(const Tensor& lhs, const Tensor& rhs) {
+    return apply_binary_op([](dtype a, dtype b) { return a < b ? 1.0f : 0.0f; }, lhs, rhs);
+  }
+
+  Tensor operator<=(const Tensor& lhs, const Tensor& rhs) {
+    return apply_binary_op([](dtype a, dtype b) { return a <= b ? 1.0f : 0.0f; }, lhs, rhs);
+  }
+
+  Tensor operator>=(const Tensor& lhs, const Tensor& rhs) {
+    return apply_binary_op([](dtype a, dtype b) { return a >= b ? 1.0f : 0.0f; }, lhs, rhs);
+  }
+
+  Tensor operator>(const Tensor& lhs, const Tensor& rhs) {
+    return apply_binary_op([](dtype a, dtype b) { return a > b ? 1.0f : 0.0f; }, lhs, rhs);
+  }
 
   /*
     matrix multiplication
@@ -483,7 +565,9 @@ size_t Tensor::get_offset(const shape_t& coord) const {
     shape manipulation
   */
 
-  Tensor Tensor::permute(veci p) const {}
+  Tensor Tensor::permute(veci p) const {
+
+  }
 
   Tensor Tensor::transpose(int dim1, int dim2) const {}
 
@@ -507,6 +591,7 @@ size_t Tensor::get_offset(const shape_t& coord) const {
   Tensor Tensor::unsqueeze(int dim) const {}
 
   Tensor Tensor::broadcast_to(const shape_t& shape) const {
+    // 检查 shape
     for (int dim_size : shape) {
       if (dim_size < 0) {
         throw std::runtime_error("broadcast target shape dimensions must be non-negative");

@@ -122,12 +122,17 @@ class Tensor {
   Tensor copy_(const Tensor& other) const;
   Tensor scatter_(int dim, const Tensor& index, const Tensor& src) const;
   
-  // 这一部分的辅助函数
+  // Helper
   size_t get_offset(const shape_t& coord) const;
 
   /*
     subscriptor
   */
+
+  Tensor slice_h(const vec<slice_t>& slices) const;
+
+  Tensor index_h(const veci& indices) const;
+
   Tensor operator[](const vec<slice_t>& slice) const;
 
   Tensor operator[](slice_t slice) const;
@@ -148,6 +153,20 @@ class Tensor {
 
       for (size_t i = 0; i < num_; ++i) {
           out.data_at(i) = f(data_at(i));
+      }
+
+      return out;
+  }
+
+  template <typename Func>
+  friend Tensor apply_binary_op(Func f, const Tensor& lhs, const Tensor& rhs) {
+      std::pair<Tensor, Tensor> bc_lr = Tensor::broadcast(lhs, rhs);
+      Tensor lhs_bc = bc_lr.first;
+      Tensor rhs_bc = bc_lr.second;
+      Tensor out = Tensor(lhs_bc.get_shape());
+
+      for (size_t i = 0; i < lhs_bc.numel(); ++i) {
+          out.data_at(i) = f(lhs_bc.data_at(i), rhs_bc.data_at(i));
       }
 
       return out;
