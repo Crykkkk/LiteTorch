@@ -109,6 +109,7 @@ class Tensor {
   int size(int dim) const;
   bool is_contiguous() const;
   bool is_contiguous_real() const;
+  void check_contiguous();
   const shape_t& get_shape() const { return shape_; }               // for graderlib
   dtype& get_data_at(int index) const { return data_at(index); }    // for graderlib
   const stride_t& get_stride() const { return stride_; }            // for graderlib

@@ -103,6 +103,40 @@ namespace at {
     return dim;
   }
 
+  shape_t infer_shape(const shape_t& purposed_shape, size_t numel) {
+    shape_t shape = purposed_shape;
+    int infer_dim = -1;
+    long long known = 1;
+
+    for (int i = 0; i < static_cast<int>(shape.size()); ++i) {
+      int dim_size = shape[i];
+      if (dim_size == -1) {
+        if (infer_dim != -1) {
+          throw std::runtime_error("invalid shape");
+        }
+        infer_dim = i;
+      } else if (dim_size < 0) {
+        throw std::runtime_error("invalid shape");
+      } else {
+        known *= dim_size;
+      }
+    }
+
+    if (infer_dim != -1) {
+      if (known == 0) {
+        throw std::runtime_error("invalid shape");
+      }
+      if (numel % known != 0) {
+        throw std::runtime_error("invalid shape");
+      }
+      shape[infer_dim] = static_cast<int>(numel / known);
+    } else if (static_cast<long long>(numel) != known) {
+      throw std::runtime_error("invalid shape");
+    }
+
+    return shape;
+  }
+
   shape_t get_index(size_t index, const shape_t& shape) {
     shape_t coord(shape.size(), 0);
 
@@ -263,6 +297,11 @@ size_t Tensor::get_offset(const shape_t& coord) const {
       expected_stride *= shape_[i];
     }
     return true;
+  }
+  
+  void Tensor::check_contiguous() {
+    if (is_contiguous_real()) is_con = true;
+    else is_con = false;
   }
 
   bool Tensor::is_contiguous() const {
@@ -565,30 +604,233 @@ size_t Tensor::get_offset(const shape_t& coord) const {
     shape manipulation
   */
 
+  // 这一部分的实现需要注意对连续性的分析，写了一个 check 函数
   Tensor Tensor::permute(veci p) const {
+    if (p.size() > dim()) throw std::runtime_error("permute: wrong dim");
+    for (int& i : p) {
+      if (i < 0) i += dim();
+      if (i < 0 || i >= dim()) throw std::runtime_error("permute: invalid idx");
+    }
+    veci existed(dim(), 0);
+    for (int i : p) {
+      if (existed[i] == 1) throw std::runtime_error("permute: repeat idx");
+      existed[i] = 1;
+    }
 
+    veci whole_perm;
+
+    for (int i = 0; i < p.size(); i++) {
+      whole_perm.push_back(p[i]);
+    }
+
+    for (int i = 0; i < dim(); i++) {
+      if (existed[i] == 0) whole_perm.push_back(i);
+    }
+
+    shape_t new_shape(dim());
+    stride_t new_stride(dim());
+
+    for (int i = 0; i < dim(); i++) {
+      new_shape[i] = shape_[whole_perm[i]];
+      new_stride[i] = stride_[whole_perm[i]];
+    }
+
+    return Tensor(new_shape, new_stride, offset_, storage_);
   }
 
-  Tensor Tensor::transpose(int dim1, int dim2) const {}
+  Tensor Tensor::transpose(int dim1, int dim2) const {
+    dim1 = wrap_dim(dim1, dim());
+    dim2 = wrap_dim(dim2, dim());
 
-  Tensor Tensor::reshape(const shape_t& purposed_shape, bool copy) const {}
+    veci perm(dim());
+    for (int i = 0; i < dim(); i++) {
+      if (i == dim1) perm[i] = dim2;
+      else if (i == dim2) perm[i] = dim1;
+      else perm[i] = i;
+    }
+    return permute(perm);
+  }
 
-  Tensor Tensor::view(const shape_t& purposed_shape) const {}
+  Tensor Tensor::reshape(const shape_t& purposed_shape, bool copy) const {
+    shape_t new_shape = infer_shape(purposed_shape, num_);
 
-  Tensor Tensor::narrow(int dim, int start, int length, bool copy) const {}
+    if (!copy && is_contiguous()) {
+      return Tensor(new_shape, compute_contiguous_stride(new_shape), offset_, storage_);
+    }
 
-  vec<Tensor> Tensor::chunk(int chunks, int dim) const {}
+    Tensor tmp = clone();
+    return Tensor(new_shape, compute_contiguous_stride(new_shape), 0, tmp.storage_);
+  }
 
-  vec<Tensor> Tensor::split(int dim, int split_size) const {}
-  vec<Tensor> Tensor::split(int dim, veci split_sections) const {}
+  Tensor Tensor::view(const shape_t& purposed_shape) const {
+    if (!is_contiguous()) {
+      throw std::runtime_error("view needs contiguous tensor");
+    }
 
-  Tensor Tensor::stack(const vec<Tensor>& inputs, int dim) {}
+    shape_t new_shape = infer_shape(purposed_shape, num_);
+    return Tensor(new_shape, compute_contiguous_stride(new_shape), offset_, storage_);
+  }
 
-  Tensor Tensor::cat(const vec<Tensor>& inputs, int dim) {}
+  Tensor Tensor::narrow(int dim, int start, int length, bool copy) const {
+    dim = wrap_dim(dim, this->dim());
+    if (length < 0) {
+      throw std::runtime_error("invalid length");
+    }
 
-  Tensor Tensor::squeeze(int dim) const {}
+    int dim_size = shape_[dim];
+    if (start < 0) {
+      start += dim_size;
+    }
+    if (start < 0 || start > dim_size || start + length > dim_size) {
+      throw std::runtime_error("narrow out of range");
+    }
 
-  Tensor Tensor::unsqueeze(int dim) const {}
+    shape_t new_shape = shape_;
+    new_shape[dim] = length;
+    Tensor out(new_shape, stride_, offset_ + start * stride_[dim], storage_);
+    return copy ? out.clone() : out;
+  }
+
+  vec<Tensor> Tensor::chunk(int chunks, int dim) const {
+    dim = wrap_dim(dim, this->dim());
+    if (chunks <= 0) {
+      throw std::runtime_error("invalid chunks");
+    }
+
+    int dim_size = shape_[dim];
+    if (dim_size == 0) {
+      vec<Tensor> outputs;
+      outputs.reserve(chunks);
+      for (int i = 0; i < chunks; ++i) {
+        outputs.push_back(narrow(dim, 0, 0));
+      }
+      return outputs;
+    }
+
+    int chunk_size = (dim_size + chunks - 1) / chunks;
+    return split(dim, chunk_size);
+  }
+
+  vec<Tensor> Tensor::split(int dim, int split_size) const {
+    dim = wrap_dim(dim, this->dim());
+    if (split_size < 0 || (split_size == 0 && shape_[dim] != 0)) {
+      throw std::runtime_error("invalid split size");
+    }
+
+    vec<Tensor> outputs;
+    int dim_size = shape_[dim];
+    if (dim_size == 0) {
+      outputs.push_back(narrow(dim, 0, 0));
+      return outputs;
+    }
+
+    for (int start = 0; start < dim_size; start += split_size) {
+      int length = std::min(split_size, dim_size - start);
+      outputs.push_back(narrow(dim, start, length));
+    }
+    return outputs;
+  }
+
+  vec<Tensor> Tensor::split(int dim, veci split_sections) const {
+    dim = wrap_dim(dim, this->dim());
+
+    int total = 0;
+    for (int length : split_sections) {
+      if (length < 0) {
+        throw std::runtime_error("invalid split size");
+      }
+      total += length;
+    }
+    if (total != shape_[dim]) {
+      throw std::runtime_error("split sizes mismatch");
+    }
+
+    vec<Tensor> outputs;
+    outputs.reserve(split_sections.size());
+    int start = 0;
+    for (int length : split_sections) {
+      outputs.push_back(narrow(dim, start, length));
+      start += length;
+    }
+    return outputs;
+  }
+
+  Tensor Tensor::stack(const vec<Tensor>& inputs, int dim) {
+    if (inputs.empty()) {
+      throw std::runtime_error("empty inputs");
+    }
+
+    int stack_dim = wrap_dim(dim, inputs[0].dim(), true);
+    vec<Tensor> expanded;
+    expanded.reserve(inputs.size());
+    for (const Tensor& input : inputs) {
+      expanded.push_back(input.unsqueeze(stack_dim));
+    }
+    return cat(expanded, stack_dim);
+  }
+
+  Tensor Tensor::cat(const vec<Tensor>& inputs, int dim) {
+    if (inputs.empty()) {
+      throw std::runtime_error("empty inputs");
+    }
+
+    dim = wrap_dim(dim, inputs[0].dim());
+    shape_t out_shape = inputs[0].shape_;
+    int cat_size = 0;
+
+    for (const Tensor& input : inputs) {
+      if (input.dim() != inputs[0].dim()) {
+        throw std::runtime_error("rank mismatch");
+      }
+      for (int i = 0; i < input.dim(); ++i) {
+        if (i != dim && input.shape_[i] != out_shape[i]) {
+          throw std::runtime_error("shape mismatch");
+        }
+      }
+      cat_size += input.shape_[dim];
+    }
+    out_shape[dim] = cat_size;
+
+    Tensor out(out_shape);
+    int dim_offset = 0;
+    for (const Tensor& input : inputs) {
+      for (size_t i = 0; i < input.num_; ++i) {
+        shape_t coord = get_index(i, input.shape_);
+        coord[dim] += dim_offset;
+        out.storage_[out.get_offset(coord)] = input.data_at(i);
+      }
+      dim_offset += input.shape_[dim];
+    }
+    return out;
+  }
+
+  Tensor Tensor::squeeze(int dim) const {
+    dim = wrap_dim(dim, this->dim());
+    if (shape_[dim] != 1) {
+      throw std::runtime_error("cannot squeeze dim");
+    }
+
+    shape_t new_shape = shape_;
+    stride_t new_stride = stride_;
+    new_shape.erase(new_shape.begin() + dim);
+    new_stride.erase(new_stride.begin() + dim);
+    return Tensor(new_shape, new_stride, offset_, storage_);
+  }
+
+  Tensor Tensor::unsqueeze(int dim) const {
+    dim = wrap_dim(dim, this->dim(), true);
+
+    shape_t new_shape = shape_;
+    stride_t new_stride = stride_;
+    int inserted_stride = 1;
+    if (dim < this->dim()) {
+      inserted_stride = stride_[dim] * shape_[dim];
+    }
+
+    new_shape.insert(new_shape.begin() + dim, 1);
+    new_stride.insert(new_stride.begin() + dim, inserted_stride);
+    return Tensor(new_shape, new_stride, offset_, storage_);
+  }
 
   Tensor Tensor::broadcast_to(const shape_t& shape) const {
     // 检查 shape
