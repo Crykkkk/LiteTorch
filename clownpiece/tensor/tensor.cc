@@ -8,6 +8,7 @@ namespace py = pybind11;
 #include <cmath>
 #include <stdexcept>
 #include <string>
+#include <algorithm>
 
 
 
@@ -70,108 +71,119 @@ namespace at {
     Begin your implement here !
   */
 
+  size_t compute_numel(const shape_t& shape) {
+    size_t numel = 1;
+    for (int dim : shape) {
+      if (dim < 0) {
+        throw std::runtime_error("shape dimensions must be non-negative");
+      }
+      numel *= static_cast<size_t>(dim);
+    }
+    return numel;
+  }
+
+  stride_t compute_contiguous_stride(const shape_t& shape) {
+    stride_t stride(shape.size(), 1);
+    int running_stride = 1;
+    for (int i = static_cast<int>(shape.size()) - 1; i >= 0; --i) {
+      stride[i] = running_stride;
+      running_stride *= shape[i];
+    }
+    return stride;
+  }
+
+  int wrap_dim(int dim, int ndim, bool allow_end=false) {
+    int upper = ndim + (allow_end ? 1 : 0);
+    if (dim < 0) {
+      dim += upper;
+    }
+    if (dim < 0 || dim >= upper) {
+      throw std::runtime_error("dim out of range");
+    }
+    return dim;
+  }
+
+  shape_t get_index(size_t index, const shape_t& shape) {
+    shape_t coord(shape.size(), 0);
+
+    for (size_t d = shape.size(); d-- > 0;) {
+        coord[d] = index % shape[d];
+        index /= shape[d];
+    }
+
+    return coord;
+}
+
+size_t Tensor::get_offset(const shape_t& coord) const {
+    if (coord.size() != shape_.size()) {
+        throw std::runtime_error("size mismatch");
+    }
+
+    size_t off = offset_;
+    for (size_t d = 0; d < shape_.size(); ++d) {
+        if (coord[d] >= shape_[d]) {
+            throw std::out_of_range("");
+        }
+        off += coord[d] * stride_[d];
+    }
+    return off;
+}
+
+  size_t Tensor::offset_at(size_t index) const {
+    if (index >= num_) {
+      throw std::out_of_range("offset_at: index out of range");
+    }
+
+    int storage_index = offset_;
+
+    if (shape_.size() == 0) return storage_index;
+
+    for (int i = shape_.size() - 1; i >= 0; i--) {
+      int coord = index % shape_[i];
+      index /= shape_[i];
+      storage_index += coord * stride_[i];
+    }
+
+    return storage_index;
+  }
+
+  // 返回的是引用，所以后面可以直接用这个来 copy
+
   dtype& Tensor::data_at(int index) const {
-    // 纯空
     if (storage_.data == nullptr) {
       throw std::runtime_error("access to empty tensor");
     }
-    // 标量
-    if (shape_.size() == 0) {
-      return storage_[offset_];
-    }
-    stride_t logic_stride;
-    size_t cnt = num_;
-    for (size_t i = 0; i < shape_.size(); i++) {
-      cnt /= shape_[i];
-      logic_stride.push_back(cnt);
-    }
-    shape_t coor(shape_.size(), 0);
-    for (size_t i = 0; i < shape_.size(); i++) {
-      coor[i] = (index / logic_stride[i]) % shape_[i];
-    }
-    size_t ans = offset_;
-    for (size_t i = 0; i < shape_.size(); i++) {
-      ans += coor[i] * stride_[i];
-    }
-    return storage_[ans];
+    return storage_[offset_at(index)];
   }
-
-  // 这个实现似乎其实比较慢，可以改进
 
   /*
     constructors and assignments
   */
-  Tensor::Tensor() = default;
-  Tensor::Tensor(dtype value): offset_(0), shape_{}, stride_{}, num_(1) {
+  Tensor::Tensor(): shape_{}, stride_{}, offset_(0), storage_(), is_con(true), num_(0) {}
+  Tensor::Tensor(dtype value): shape_{}, stride_{}, offset_(0), storage_(), is_con(true), num_(1) {
     storage_ = Storage(1, value);
   }
-  Tensor::Tensor(const shape_t& shape):offset_(0), shape_(shape), stride_{} {
-    size_t cnt = 1;
-    for (size_t i : shape) {
-      cnt *= i;
-    }
-    num_ = cnt;
-    storage_ = Storage(cnt);
-
-    if (shape.size()) {
-      for (int i = 0; i <= shape.size() - 1; i++) {
-        cnt /= shape[i];
-        stride_.push_back(cnt);
-      }
-    }
+  Tensor::Tensor(const shape_t& shape): shape_(shape), stride_(compute_contiguous_stride(shape)), offset_(0), storage_(), is_con(true), num_(compute_numel(shape)) {
+    storage_ = Storage(num_);
   }
-  Tensor::Tensor(const shape_t& shape, dtype value): offset_(0), shape_(shape), stride_{} {
-    size_t cnt = 1;
-    for (size_t i : shape) {
-      cnt *= i;
-    }
-    num_ = cnt;
-    storage_ = Storage(cnt, value);
-    if (shape.size()) {
-      for (int i = 0; i <= shape.size() - 1; i++) {
-        cnt /= shape[i];
-        stride_.push_back(cnt);
-      }
-    }
+  Tensor::Tensor(const shape_t& shape, dtype value): shape_(shape), stride_(compute_contiguous_stride(shape)), offset_(0), storage_(), is_con(true), num_(compute_numel(shape)) {
+    storage_ = Storage(num_, value);
   }
-  Tensor::Tensor(const shape_t& shape, std::function<dtype()> generator): offset_(0), shape_(shape), stride_{} {
-    size_t cnt = 1;
-    for (size_t i : shape) {
-      cnt *= i;
-    }
-    num_ = cnt;
-    storage_ = Storage(cnt, generator);
-    if (shape.size()) {
-      for (int i = 0; i <= shape.size() - 1; i++) {
-        cnt /= shape[i];
-        stride_.push_back(cnt);
-      }
-    }
+  Tensor::Tensor(const shape_t& shape, std::function<dtype()> generator): shape_(shape), stride_(compute_contiguous_stride(shape)), offset_(0), storage_(), is_con(true), num_(compute_numel(shape)) {
+    storage_ = Storage(num_, generator);
   }
-  Tensor::Tensor(const shape_t& shape, const vec<dtype>& data): offset_(0), shape_(shape), stride_{} {
-    size_t cnt = 1;
-    for (size_t i : shape) {
-      cnt *= i;
-    }
-    num_ = cnt;
-    if (data.size() != cnt) {
+  Tensor::Tensor(const shape_t& shape, const vec<dtype>& data): shape_(shape), stride_(compute_contiguous_stride(shape)), offset_(0), storage_(), is_con(true), num_(compute_numel(shape)) {
+    if (data.size() != num_) {
       throw std::runtime_error("wrong data dim");
     }
     storage_ = Storage(data);
-    if (shape.size()) {
-      for (int i = 0; i <= shape.size() - 1; i++) {
-        cnt /= shape[i];
-        stride_.push_back(cnt);
-      }
-    }
   }
   Tensor::Tensor(const shape_t& shape, const stride_t& stride, int offset, Storage storage): 
-   shape_(shape), stride_(stride), offset_(offset), storage_(storage) {
-      size_t cnt = 1;
-      for (size_t i : shape) {
-        cnt *= i;
+   shape_(shape), stride_(stride), offset_(offset), storage_(storage), is_con(true), num_(0) {
+      if (stride.size() != shape.size()) {
+        throw std::runtime_error("shape and stride rank mismatch");
       }
-      num_ = cnt;
+      num_ = compute_numel(shape);
       is_con = is_contiguous_real();
    }
 
@@ -191,10 +203,10 @@ namespace at {
   }
 
   Tensor& Tensor::operator=(dtype value) {
-    if (shape_ != shape_t()) {
-      throw std::runtime_error("Invalid for non-scalar tensor");
+    if (num_ != 1) {
+      throw std::runtime_error("Invalid for non-singleton tensor");
     }
-    storage_ = Storage(1, value);
+    data_at(0) = value;
     return *this;
   }
 
@@ -209,8 +221,8 @@ namespace at {
     only valid for singleton tensor
   */
   dtype Tensor::item() const {
-    if (shape_ != shape_t()) {
-      throw std::runtime_error("Invalid for non-scalar tensor");
+    if (num_ != 1) {
+      throw std::runtime_error("Invalid for non-singleton tensor");
     }
 
     return (data_at(0));
@@ -233,19 +245,24 @@ namespace at {
   }
 
   int Tensor::size(int dim) const {
-    if (dim > shape_.size()) {
+    if (dim < 0) {
+      dim += shape_.size();
+    }
+    if (dim < 0 || dim >= shape_.size()) {
       throw std::out_of_range("dim out of range");
     }
-    return shape_[dim - 1];
+    return shape_[dim];
   }
 
   bool Tensor::is_contiguous_real() const {
-    if (shape_.size() <= 1) return true;
-    bool flag = true;
-    for (int i = 0; i < shape_.size() - 1; i++) {
-      if (stride_[i] <= stride_[i + 1]) flag = false;
+    int expected_stride = 1;
+    for (int i = shape_.size() - 1; i >= 0; i--) {
+      if (stride_[i] != expected_stride) {
+        return false;
+      }
+      expected_stride *= shape_[i];
     }
-    return flag;
+    return true;
   }
 
   bool Tensor::is_contiguous() const {
@@ -256,20 +273,74 @@ namespace at {
   /*
     clone, make contiguous, copy_ and scatter
   */
-  Tensor Tensor::clone() const {}
+  Tensor Tensor::clone() const {
+    Tensor out(shape_);
 
-  Tensor Tensor::contiguous() const {}
+    for (size_t i = 0; i < num_; ++i) {
+        out.data_at(i) = data_at(i);
+    }
 
-  Tensor Tensor::copy_(const Tensor& other) const {}
+    return out;
+  }
 
-  Tensor Tensor::scatter_(int dim, const Tensor& index, const Tensor& src) const {}
+  Tensor Tensor::contiguous() const {
+    if (is_contiguous()) return *this;
+    return clone();
+  }
+
+  Tensor Tensor::copy_(const Tensor& other) const {
+    if (num_ != other.num_) throw std::runtime_error("mismatch numel");
+    for (int i = 0; i < num_; i++) {
+      data_at(i) = other.data_at(i);
+    }
+    return *this;
+  }
+
+  Tensor Tensor::scatter_(int dim, const Tensor& index, const Tensor& src) const {
+    // 先检查一下尺寸
+    if (dim < 0 || static_cast<size_t>(dim) >= shape_.size()) {
+      throw std::runtime_error("dim out of range");
+    }
+
+    if (index.shape_ != src.shape_) {
+      throw std::runtime_error("index and src must have same shape");
+    }
+
+    if (index.shape_.size() != shape_.size()) {
+      throw std::runtime_error("rank mismatch");
+    }
+
+    for (size_t d = 0; d < shape_.size(); ++d) {
+        if (d != static_cast<size_t>(dim) && index.shape_[d] != shape_[d]) {
+            throw std::runtime_error("shape mismatch with *this");
+        }
+    }
+
+
+    for (size_t i = 0; i < src.num_; ++i) {
+      shape_t coord = get_index(i, src.shape_);
+
+      int target = static_cast<int>(index.data_at(i));
+      if (target < 0 || static_cast<size_t>(target) >= shape_[dim]) {
+          throw std::runtime_error("index value out of bounds");
+      }
+
+      coord[dim] = static_cast<size_t>(target);
+
+      storage_[get_offset(coord)] = src.data_at(i);
+    }
+
+    return *this;
+  }
 
 
   /*
     subscriptor
   */
 
-  Tensor Tensor::operator[](const vec<slice_t>& slices) const {}
+  Tensor Tensor::operator[](const vec<slice_t>& slices) const {
+    
+  }
 
   Tensor Tensor::operator[](slice_t slice) const {}
 
@@ -280,7 +351,10 @@ namespace at {
   /*
     operators
   */
-  Tensor Tensor::operator-() const {}
+  
+  Tensor Tensor::operator-() const {
+    return apply_unary_op([](dtype d) {return -d;});
+  }
 
   Tensor operator+(const Tensor& lhs, const Tensor& rhs) {}
   
@@ -314,38 +388,76 @@ namespace at {
   /*
     other mathematical operations
   */
-  Tensor Tensor::sign() const {}
+  Tensor Tensor::sign() const {
+    return apply_unary_op([](dtype d) {if (d == 0) return 0; return (d > 0)? 1 : -1;});
+  }
 
-  Tensor Tensor::abs() const {}
-  Tensor abs(const Tensor& tensor) {}
+  Tensor Tensor::abs() const {
+    return apply_unary_op([](dtype d) {return std::max(d, -d);});
+  }
+  Tensor abs(const Tensor& tensor) {
+    return apply_unary_op(tensor, [](dtype d) {return std::max(d, -d);});
+  }
 
-  Tensor Tensor::sin() const {}
-  Tensor sin(const Tensor& tensor) {}
+  Tensor Tensor::sin() const {
+    return apply_unary_op([](dtype d) {return std::sin(d);});
+  }
+  Tensor sin(const Tensor& tensor) {
+    return apply_unary_op(tensor, [](dtype d) {return std::sin(d);});
+  }
 
-  Tensor Tensor::cos() const {}
-  Tensor cos(const Tensor& tensor) {}
-  Tensor Tensor::tanh() const {}
-  Tensor tanh(const Tensor& tensor) {}
+  Tensor Tensor::cos() const {
+    return apply_unary_op([](dtype d) {return std::cos(d);});
+  }
+  Tensor cos(const Tensor& tensor) {
+    return apply_unary_op(tensor, [](dtype d) {return std::cos(d);});
+  }
+  Tensor Tensor::tanh() const {
+    return apply_unary_op([](dtype d) {return std::tanh(d);});
+  }
+  Tensor tanh(const Tensor& tensor) {
+    return apply_unary_op(tensor, [](dtype d) {return std::tanh(d);});
+  }
 
-  Tensor Tensor::clamp(dtype min, dtype max) const {}
+  Tensor Tensor::clamp(dtype min, dtype max) const {
+    return apply_unary_op([min, max](dtype d) {return std::min(max, std::max(min, d));});
+  }
 
-  Tensor clamp(const Tensor& tensor, dtype min, dtype max) {}
+  Tensor clamp(const Tensor& tensor, dtype min, dtype max) {
+    return apply_unary_op(tensor, [min, max](dtype d) {return std::min(max, std::max(min, d));});
+  }
 
-  Tensor Tensor::log() const {}
+  Tensor Tensor::log() const {
+    return apply_unary_op([](dtype d) {return std::log(d);});
+  }
 
-  Tensor log(const Tensor& tensor) {}
+  Tensor log(const Tensor& tensor) {
+    return apply_unary_op(tensor, [](dtype d) {return std::log(d);});
+  }
 
-  Tensor Tensor::exp() const {}
+  Tensor Tensor::exp() const {
+    return apply_unary_op([](dtype d) {return std::exp(d);});
+  }
 
-  Tensor exp(const Tensor& tensor) {}
+  Tensor exp(const Tensor& tensor) {
+    return apply_unary_op(tensor, [](dtype d) {return std::exp(d);});
+  }
 
-  Tensor Tensor::pow(dtype exponent) const {}
+  Tensor Tensor::pow(dtype exponent) const {
+    return apply_unary_op([exponent](dtype d) {return std::pow(d, exponent);});
+  }
 
-  Tensor pow(const Tensor& tensor, dtype exponent) {}
+  Tensor pow(const Tensor& tensor, dtype exponent) {
+    return apply_unary_op(tensor, [exponent](dtype d) {return std::pow(d, exponent);});
+  }
 
-  Tensor Tensor::sqrt() const {}
+  Tensor Tensor::sqrt() const {
+    return apply_unary_op([](dtype d) {return std::sqrt(d);});
+  }
 
-  Tensor sqrt(const Tensor& tensor) {}
+  Tensor sqrt(const Tensor& tensor) {
+    return apply_unary_op(tensor, [](dtype d) {return std::sqrt(d);});
+  }
 
   Tensor Tensor::sum(int dim, bool keepdims) const {}
 
@@ -394,10 +506,104 @@ namespace at {
 
   Tensor Tensor::unsqueeze(int dim) const {}
 
-  Tensor Tensor::broadcast_to(const shape_t& shape) const {}
+  Tensor Tensor::broadcast_to(const shape_t& shape) const {
+    for (int dim_size : shape) {
+      if (dim_size < 0) {
+        throw std::runtime_error("broadcast target shape dimensions must be non-negative");
+      }
+    }
 
-  std::pair<Tensor, Tensor> Tensor::broadcast(const Tensor& lhs, const Tensor& rhs) {}
-  vec<Tensor> Tensor::broadcast(const vec<Tensor>& tensors) {}
+    if (shape.size() < shape_.size()) {
+      throw std::runtime_error("cannot broadcast to fewer dimensions");
+    }
+
+    stride_t new_stride(shape.size(), 0);
+    int rank_offset = static_cast<int>(shape.size() - shape_.size());
+
+    for (int out_dim = static_cast<int>(shape.size()) - 1; out_dim >= 0; --out_dim) {
+      int in_dim = out_dim - rank_offset;
+      int target_size = shape[out_dim];
+
+      if (in_dim < 0) {
+        new_stride[out_dim] = 0;
+        continue;
+      }
+
+      int current_size = shape_[in_dim];
+      if (current_size == target_size) {
+        new_stride[out_dim] = stride_[in_dim];
+      } else if (current_size == 1) {
+        new_stride[out_dim] = 0;
+      } else {
+        throw std::runtime_error("shape is not broadcastable");
+      }
+    }
+
+    return Tensor(shape, new_stride, offset_, storage_);
+  }
+
+  std::pair<Tensor, Tensor> Tensor::broadcast(const Tensor& lhs, const Tensor& rhs) {
+    shape_t out_shape;
+    int out_rank = std::max(lhs.dim(), rhs.dim());
+    out_shape.resize(out_rank);
+
+    for (int i = 0; i < out_rank; ++i) {
+      int lhs_dim = static_cast<int>(lhs.shape_.size()) - out_rank + i;
+      int rhs_dim = static_cast<int>(rhs.shape_.size()) - out_rank + i;
+      int lhs_size = lhs_dim < 0 ? 1 : lhs.shape_[lhs_dim];
+      int rhs_size = rhs_dim < 0 ? 1 : rhs.shape_[rhs_dim];
+
+      if (lhs_size == rhs_size) {
+        out_shape[i] = lhs_size;
+      } else if (lhs_size == 1) {
+        out_shape[i] = rhs_size;
+      } else if (rhs_size == 1) {
+        out_shape[i] = lhs_size;
+      } else {
+        throw std::runtime_error("shapes are not broadcastable");
+      }
+    }
+
+    return {lhs.broadcast_to(out_shape), rhs.broadcast_to(out_shape)};
+  }
+
+  vec<Tensor> Tensor::broadcast(const vec<Tensor>& tensors) {
+    if (tensors.empty()) {
+      throw std::runtime_error("broadcast expects at least one tensor");
+    }
+
+    shape_t out_shape;
+    for (const Tensor& tensor : tensors) {
+      int out_rank = std::max(static_cast<int>(out_shape.size()), tensor.dim());
+      shape_t next_shape(out_rank, 1);
+
+      for (int i = 0; i < out_rank; ++i) {
+        int current_dim = static_cast<int>(out_shape.size()) - out_rank + i;
+        int tensor_dim = tensor.dim() - out_rank + i;
+        int current_size = current_dim < 0 ? 1 : out_shape[current_dim];
+        int tensor_size = tensor_dim < 0 ? 1 : tensor.shape_[tensor_dim];
+
+        if (current_size == tensor_size) {
+          next_shape[i] = current_size;
+        } else if (current_size == 1) {
+          next_shape[i] = tensor_size;
+        } else if (tensor_size == 1) {
+          next_shape[i] = current_size;
+        } else {
+          throw std::runtime_error("shapes are not broadcastable");
+        }
+      }
+
+      out_shape = next_shape;
+    }
+
+    vec<Tensor> outputs;
+    outputs.reserve(tensors.size());
+    for (const Tensor& tensor : tensors) {
+      outputs.push_back(tensor.broadcast_to(out_shape));
+    }
+    return outputs;
+  }
 
 
 

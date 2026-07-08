@@ -5,6 +5,7 @@
 #include <vector>
 #include <utility>
 #include <random>
+#include <algorithm>
 
 namespace at {
 /*

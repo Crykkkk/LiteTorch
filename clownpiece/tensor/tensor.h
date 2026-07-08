@@ -76,6 +76,7 @@ class Tensor {
     constructors and assignments
   */
   dtype& data_at(int index) const;
+  size_t offset_at(size_t index) const;
   Tensor();
   Tensor(dtype value);
   explicit Tensor(const shape_t& shape);
@@ -120,6 +121,9 @@ class Tensor {
   Tensor contiguous() const;
   Tensor copy_(const Tensor& other) const;
   Tensor scatter_(int dim, const Tensor& index, const Tensor& src) const;
+  
+  // 这一部分的辅助函数
+  size_t get_offset(const shape_t& coord) const;
 
   /*
     subscriptor
@@ -137,6 +141,17 @@ class Tensor {
     operators  
   */
   Tensor operator-() const;
+
+  template <typename Func>
+  Tensor apply_unary_op(Func f) const {
+      Tensor out(get_shape());
+
+      for (size_t i = 0; i < num_; ++i) {
+          out.data_at(i) = f(data_at(i));
+      }
+
+      return out;
+  }
 
   friend Tensor operator+(const Tensor& lhs, const Tensor& rhs);
   // how is tensor +-*/ scalar handled?
@@ -247,6 +262,19 @@ class Tensor {
   non-member version operations on Tensor.
 */
 
+template <typename Func>
+Tensor apply_unary_op(Tensor in, Func f) {
+    Tensor out(in.get_shape());
+
+    for (size_t i = 0; i < in.numel(); ++i) {
+        out.data_at(i) = f(in.data_at(i));
+    }
+
+    return out;
+}
+
+// Binary Op 要先实现广播
+
 Tensor abs(const Tensor& tensor);
 
 Tensor sin(const Tensor& tensor);
@@ -271,6 +299,8 @@ std::pair<Tensor, Tensor> max(const Tensor& tensor, int dim, bool keepdims=false
 
 Tensor softmax(const Tensor& tensor, int dim);
 
+
+
 /*
   helper constructors
 */
@@ -294,6 +324,8 @@ Tensor range(dtype start, dtype end, dtype step);
 
 Tensor linspace(dtype start, dtype end, int num_steps);
 
+// 辅助函数
+shape_t get_index(size_t index, const shape_t& shape);
 /*
   formal declaration of friend function
 */
