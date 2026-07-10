@@ -1,5 +1,28 @@
 from setuptools import setup, Extension
 import pybind11
+import os
+
+backend = os.getenv("CT_PARALLEL_BACKEND", "seq").lower()
+valid_backends = {"seq", "thread", "openmp", "pool"}
+if backend not in valid_backends:
+    raise RuntimeError(f"Unknown CT_PARALLEL_BACKEND={backend!r}; expected one of {sorted(valid_backends)}")
+
+define_macros = []
+extra_compile_args = ['-std=c++17', '-O3', '-Wall']
+extra_link_args = []
+
+if backend == "thread":
+    define_macros.append(("CT_PARALLEL_THREAD_PER_OP", "1"))
+    extra_compile_args.append("-pthread")
+    extra_link_args.append("-pthread")
+elif backend == "openmp":
+    define_macros.append(("CT_PARALLEL_OPENMP", "1"))
+    extra_compile_args.append("-fopenmp")
+    extra_link_args.append("-fopenmp")
+elif backend == "pool":
+    define_macros.append(("CT_PARALLEL_THREAD_POOL", "1"))
+    extra_compile_args.append("-pthread")
+    extra_link_args.append("-pthread")
 
 ext_modules = [
     Extension(
@@ -13,8 +36,10 @@ ext_modules = [
             pybind11.get_include(),
             "tensor/",
         ],
+        define_macros=define_macros,
         language='c++',
-        extra_compile_args=['-std=c++17', '-O3', '-Wall'],
+        extra_compile_args=extra_compile_args,
+        extra_link_args=extra_link_args,
     ),
 ]
 

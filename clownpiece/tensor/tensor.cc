@@ -614,31 +614,28 @@ size_t Tensor::get_offset(const shape_t& coord) const {
     out_shape.push_back(k);
     Tensor out(out_shape, 0.0f);
 
-    size_t batch_numel = compute_numel(batch_shape);
-    for (size_t b = 0; b < batch_numel; ++b) {
-      shape_t batch_coord = get_index(b, batch_shape);
-      for (int i = 0; i < n; ++i) {
-        for (int j = 0; j < k; ++j) {
-          dtype acc = 0;
-          for (int q = 0; q < m; ++q) {
-            shape_t lhs_coord = batch_coord;
-            lhs_coord.push_back(i);
-            lhs_coord.push_back(q);
+    size_t batch_rank = batch_shape.size();
+    parallel_detail::parallel_for(0, out.numel(), [&](size_t out_index) {
+      shape_t out_coord = get_index(out_index, out_shape);
+      shape_t batch_coord(out_coord.begin(), out_coord.begin() + batch_rank);
+      int row = out_coord[batch_rank];
+      int col = out_coord[batch_rank + 1];
 
-            shape_t rhs_coord = batch_coord;
-            rhs_coord.push_back(q);
-            rhs_coord.push_back(j);
+      dtype acc = 0;
+      for (int q = 0; q < m; ++q) {
+        shape_t lhs_coord = batch_coord;
+        lhs_coord.push_back(row);
+        lhs_coord.push_back(q);
 
-            acc += lhs_bc.storage_[lhs_bc.get_offset(lhs_coord)] * rhs_bc.storage_[rhs_bc.get_offset(rhs_coord)];
-          }
+        shape_t rhs_coord = batch_coord;
+        rhs_coord.push_back(q);
+        rhs_coord.push_back(col);
 
-          shape_t out_coord = batch_coord;
-          out_coord.push_back(i);
-          out_coord.push_back(j);
-          out.storage_[out.get_offset(out_coord)] = acc;
-        }
+        acc += lhs_bc.storage_[lhs_bc.get_offset(lhs_coord)] * rhs_bc.storage_[rhs_bc.get_offset(rhs_coord)];
       }
-    }
+
+      out.data_at(out_index) = acc;
+    });
 
     if (lhs.dim() == 1) {
       out = out.squeeze(static_cast<int>(batch_shape.size()));

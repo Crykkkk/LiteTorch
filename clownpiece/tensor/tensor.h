@@ -4,10 +4,200 @@
 
 #include "meta.h"
 #include <algorithm>
-#include <iostream>
+#include <atomic>
+#include <condition_variable>
+#include <cstdlib>
+#include <exception>
 #include <functional>
+#include <iostream>
+#include <mutex>
+#include <queue>
+#include <thread>
+
+#ifdef CT_PARALLEL_OPENMP
+#include <omp.h>
+#endif
 
 namespace at {
+
+namespace parallel_detail {
+  constexpr size_t kMinParallelWork = 4096;
+
+  inline size_t configured_num_threads() {
+    const char* env = std::getenv("CT_NUM_THREADS");
+    if (env != nullptr) {
+      char* end = nullptr;
+      long parsed = std::strtol(env, &end, 10);
+      if (end != env && parsed > 0) {
+        return static_cast<size_t>(parsed);
+      }
+    }
+
+    unsigned int hw = std::thread::hardware_concurrency();
+    return hw == 0 ? 1 : static_cast<size_t>(hw);
+  }
+
+  inline size_t worker_count(size_t work) {
+    if (work < kMinParallelWork) {
+      return 1;
+    }
+    return std::max<size_t>(1, std::min(configured_num_threads(), work));
+  }
+
+  inline std::pair<size_t, size_t> chunk_bounds(size_t begin, size_t end, size_t task_id, size_t tasks) {
+    size_t total = end - begin;
+    size_t chunk_begin = begin + total * task_id / tasks;
+    size_t chunk_end = begin + total * (task_id + 1) / tasks;
+    return {chunk_begin, chunk_end};
+  }
+
+#ifdef CT_PARALLEL_THREAD_POOL
+  class ThreadPool {
+   public:
+    explicit ThreadPool(size_t threads) : stop_(false) {
+      threads = std::max<size_t>(1, threads);
+      for (size_t i = 0; i < threads; ++i) {
+        workers_.emplace_back([this]() { worker_loop(); });
+      }
+    }
+
+    ~ThreadPool() {
+      {
+        std::lock_guard<std::mutex> lock(mutex_);
+        stop_ = true;
+      }
+      condition_.notify_all();
+      for (std::thread& worker : workers_) {
+        if (worker.joinable()) {
+          worker.join();
+        }
+      }
+    }
+
+    void submit(std::function<void()> task) {
+      {
+        std::lock_guard<std::mutex> lock(mutex_);
+        tasks_.push(std::move(task));
+      }
+      condition_.notify_one();
+    }
+
+   private:
+    void worker_loop() {
+      while (true) {
+        std::function<void()> task;
+        {
+          std::unique_lock<std::mutex> lock(mutex_);
+          condition_.wait(lock, [this]() { return stop_ || !tasks_.empty(); });
+          if (stop_ && tasks_.empty()) {
+            return;
+          }
+          task = std::move(tasks_.front());
+          tasks_.pop();
+        }
+        task();
+      }
+    }
+
+    vec<std::thread> workers_;
+    std::queue<std::function<void()>> tasks_;
+    std::mutex mutex_;
+    std::condition_variable condition_;
+    bool stop_;
+  };
+
+  inline ThreadPool& global_pool() {
+    static ThreadPool pool(configured_num_threads());
+    return pool;
+  }
+#endif
+
+  template <typename Func>
+  void sequential_for(size_t begin, size_t end, Func fn) {
+    for (size_t i = begin; i < end; ++i) {
+      fn(i);
+    }
+  }
+
+  template <typename Func>
+  void parallel_for(size_t begin, size_t end, Func fn) {
+    if (end <= begin) {
+      return;
+    }
+
+    size_t tasks = worker_count(end - begin);
+    if (tasks == 1) {
+      sequential_for(begin, end, fn);
+      return;
+    }
+
+#ifdef CT_PARALLEL_THREAD_PER_OP
+    vec<std::thread> workers;
+    workers.reserve(tasks);
+    std::exception_ptr error = nullptr;
+    std::mutex error_mutex;
+
+    for (size_t task_id = 0; task_id < tasks; ++task_id) {
+      auto bounds = chunk_bounds(begin, end, task_id, tasks);
+      workers.emplace_back([&, bounds]() {
+        try {
+          sequential_for(bounds.first, bounds.second, fn);
+        } catch (...) {
+          std::lock_guard<std::mutex> lock(error_mutex);
+          if (error == nullptr) {
+            error = std::current_exception();
+          }
+        }
+      });
+    }
+
+    for (std::thread& worker : workers) {
+      worker.join();
+    }
+    if (error != nullptr) {
+      std::rethrow_exception(error);
+    }
+#elif defined(CT_PARALLEL_OPENMP)
+    #pragma omp parallel for schedule(static) num_threads(tasks)
+    for (long long i = static_cast<long long>(begin); i < static_cast<long long>(end); ++i) {
+      fn(static_cast<size_t>(i));
+    }
+#elif defined(CT_PARALLEL_THREAD_POOL)
+    std::atomic<size_t> remaining(tasks);
+    std::exception_ptr error = nullptr;
+    std::mutex error_mutex;
+    std::mutex done_mutex;
+    std::condition_variable done_condition;
+
+    for (size_t task_id = 0; task_id < tasks; ++task_id) {
+      auto bounds = chunk_bounds(begin, end, task_id, tasks);
+      global_pool().submit([&, bounds]() {
+        try {
+          sequential_for(bounds.first, bounds.second, fn);
+        } catch (...) {
+          std::lock_guard<std::mutex> lock(error_mutex);
+          if (error == nullptr) {
+            error = std::current_exception();
+          }
+        }
+
+        if (remaining.fetch_sub(1) == 1) {
+          done_condition.notify_one();
+        }
+      });
+    }
+
+    std::unique_lock<std::mutex> lock(done_mutex);
+    done_condition.wait(lock, [&]() { return remaining.load() == 0; });
+    if (error != nullptr) {
+      std::rethrow_exception(error);
+    }
+#else
+    sequential_for(begin, end, fn);
+#endif
+  }
+}
+
 class Storage {
 
  public:
@@ -152,9 +342,9 @@ class Tensor {
   Tensor apply_unary_op(Func f) const {
       Tensor out(get_shape());
 
-      for (size_t i = 0; i < num_; ++i) {
+      parallel_detail::parallel_for(0, num_, [&](size_t i) {
           out.data_at(i) = f(data_at(i));
-      }
+      });
 
       return out;
   }
@@ -166,9 +356,9 @@ class Tensor {
       Tensor rhs_bc = bc_lr.second;
       Tensor out = Tensor(lhs_bc.get_shape());
 
-      for (size_t i = 0; i < lhs_bc.numel(); ++i) {
+      parallel_detail::parallel_for(0, lhs_bc.numel(), [&](size_t i) {
           out.data_at(i) = f(lhs_bc.data_at(i), rhs_bc.data_at(i));
-      }
+      });
 
       return out;
   }
@@ -286,9 +476,9 @@ template <typename Func>
 Tensor apply_unary_op(Tensor in, Func f) {
     Tensor out(in.get_shape());
 
-    for (size_t i = 0; i < in.numel(); ++i) {
+    parallel_detail::parallel_for(0, in.numel(), [&](size_t i) {
         out.data_at(i) = f(in.data_at(i));
-    }
+    });
 
     return out;
 }
