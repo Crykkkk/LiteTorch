@@ -9,6 +9,7 @@ namespace py = pybind11;
 #include <stdexcept>
 #include <string>
 #include <algorithm>
+#include <limits>
 
 
 
@@ -135,6 +136,61 @@ namespace at {
     }
 
     return shape;
+  }
+
+  shape_t infer_broadcast_shape(const shape_t& lhs, const shape_t& rhs) {
+    int out_rank = std::max(static_cast<int>(lhs.size()), static_cast<int>(rhs.size()));
+    shape_t out_shape(out_rank, 1);
+
+    for (int i = 0; i < out_rank; ++i) {
+      int lhs_dim = static_cast<int>(lhs.size()) - out_rank + i;
+      int rhs_dim = static_cast<int>(rhs.size()) - out_rank + i;
+      int lhs_size = lhs_dim < 0 ? 1 : lhs[lhs_dim];
+      int rhs_size = rhs_dim < 0 ? 1 : rhs[rhs_dim];
+
+      if (lhs_size == rhs_size) {
+        out_shape[i] = lhs_size;
+      } else if (lhs_size == 1) {
+        out_shape[i] = rhs_size;
+      } else if (rhs_size == 1) {
+        out_shape[i] = lhs_size;
+      } else {
+        throw std::runtime_error("shapes are not broadcastable");
+      }
+    }
+
+    return out_shape;
+  }
+
+  shape_t reduction_shape(const shape_t& shape, int dim, bool keepdims) {
+    shape_t out_shape = shape;
+    if (keepdims) {
+      out_shape[dim] = 1;
+    } else {
+      out_shape.erase(out_shape.begin() + dim);
+    }
+    return out_shape;
+  }
+
+  shape_t reduction_input_coord(const shape_t& out_coord, int in_dim_count, int reduce_dim, int reduce_index, bool keepdims) {
+    shape_t coord(in_dim_count, 0);
+
+    if (keepdims) {
+      coord = out_coord;
+      coord[reduce_dim] = reduce_index;
+      return coord;
+    }
+
+    int out_pos = 0;
+    for (int d = 0; d < in_dim_count; ++d) {
+      if (d == reduce_dim) {
+        coord[d] = reduce_index;
+      } else {
+        coord[d] = out_coord[out_pos++];
+      }
+    }
+
+    return coord;
   }
 
   shape_t get_index(size_t index, const shape_t& shape) {
@@ -501,9 +557,101 @@ size_t Tensor::get_offset(const shape_t& coord) const {
   /*
     matrix multiplication
   */
-  Tensor matmul(const Tensor& lhs, const Tensor& rhs) {}
+  Tensor matmul(const Tensor& lhs, const Tensor& rhs) {
+    if (lhs.dim() == 0 || rhs.dim() == 0) {
+      throw std::runtime_error("matmul expects at least 1-D tensors");
+    }
+
+    if (lhs.dim() == 1 && rhs.dim() == 1) {
+      if (lhs.shape_[0] != rhs.shape_[0]) {
+        throw std::runtime_error("matmul shape mismatch");
+      }
+
+      dtype acc = 0;
+      for (int i = 0; i < lhs.shape_[0]; ++i) {
+        acc += lhs.data_at(i) * rhs.data_at(i);
+      }
+      return Tensor(acc);
+    }
+
+    Tensor lhs_mat = lhs;
+    Tensor rhs_mat = rhs;
+
+    if (lhs.dim() == 1) {
+      lhs_mat = Tensor({1, lhs.shape_[0]}, {0, lhs.stride_[0]}, lhs.offset_, lhs.storage_);
+    }
+    if (rhs.dim() == 1) {
+      rhs_mat = Tensor({rhs.shape_[0], 1}, {rhs.stride_[0], 0}, rhs.offset_, rhs.storage_);
+    }
+
+    int lhs_rank = lhs_mat.dim();
+    int rhs_rank = rhs_mat.dim();
+    int n = lhs_mat.shape_[lhs_rank - 2];
+    int m = lhs_mat.shape_[lhs_rank - 1];
+    int rhs_m = rhs_mat.shape_[rhs_rank - 2];
+    int k = rhs_mat.shape_[rhs_rank - 1];
+
+    if (m != rhs_m) {
+      throw std::runtime_error("matmul shape mismatch");
+    }
+
+    shape_t lhs_batch(lhs_mat.shape_.begin(), lhs_mat.shape_.end() - 2);
+    shape_t rhs_batch(rhs_mat.shape_.begin(), rhs_mat.shape_.end() - 2);
+    shape_t batch_shape = infer_broadcast_shape(lhs_batch, rhs_batch);
+
+    shape_t lhs_target = batch_shape;
+    lhs_target.push_back(n);
+    lhs_target.push_back(m);
+    shape_t rhs_target = batch_shape;
+    rhs_target.push_back(m);
+    rhs_target.push_back(k);
+
+    Tensor lhs_bc = lhs_mat.broadcast_to(lhs_target);
+    Tensor rhs_bc = rhs_mat.broadcast_to(rhs_target);
+
+    shape_t out_shape = batch_shape;
+    out_shape.push_back(n);
+    out_shape.push_back(k);
+    Tensor out(out_shape, 0.0f);
+
+    size_t batch_numel = compute_numel(batch_shape);
+    for (size_t b = 0; b < batch_numel; ++b) {
+      shape_t batch_coord = get_index(b, batch_shape);
+      for (int i = 0; i < n; ++i) {
+        for (int j = 0; j < k; ++j) {
+          dtype acc = 0;
+          for (int q = 0; q < m; ++q) {
+            shape_t lhs_coord = batch_coord;
+            lhs_coord.push_back(i);
+            lhs_coord.push_back(q);
+
+            shape_t rhs_coord = batch_coord;
+            rhs_coord.push_back(q);
+            rhs_coord.push_back(j);
+
+            acc += lhs_bc.storage_[lhs_bc.get_offset(lhs_coord)] * rhs_bc.storage_[rhs_bc.get_offset(rhs_coord)];
+          }
+
+          shape_t out_coord = batch_coord;
+          out_coord.push_back(i);
+          out_coord.push_back(j);
+          out.storage_[out.get_offset(out_coord)] = acc;
+        }
+      }
+    }
+
+    if (lhs.dim() == 1) {
+      out = out.squeeze(static_cast<int>(batch_shape.size()));
+    }
+    if (rhs.dim() == 1) {
+      out = out.squeeze(out.dim() - 1);
+    }
+
+    return out;
+  }
 
   Tensor operator^(const Tensor& lhs, const Tensor& rhs) {
+    return matmul(lhs, rhs);
   }
 
   /*
@@ -580,25 +728,94 @@ size_t Tensor::get_offset(const shape_t& coord) const {
     return apply_unary_op(tensor, [](dtype d) {return std::sqrt(d);});
   }
 
-  Tensor Tensor::sum(int dim, bool keepdims) const {}
+  Tensor Tensor::sum(int dim, bool keepdims) const {
+    dim = wrap_dim(dim, this->dim());
 
-  Tensor sum(const Tensor& tensor, int dim, bool keepdims) {}
+    shape_t out_shape = reduction_shape(shape_, dim, keepdims);
+    Tensor out(out_shape, 0.0f);
 
-  std::pair<Tensor, Tensor> Tensor::max(int dim, bool keepdims) const {}
+    for (size_t i = 0; i < num_; ++i) {
+      shape_t coord = get_index(i, shape_);
+      shape_t out_coord = coord;
+      if (keepdims) {
+        out_coord[dim] = 0;
+      } else {
+        out_coord.erase(out_coord.begin() + dim);
+      }
+      out.storage_[out.get_offset(out_coord)] += data_at(i);
+    }
 
-  std::pair<Tensor, Tensor> max(const Tensor& tensor, int dim, bool keepdims) {}
+    return out;
+  }
 
-  Tensor Tensor::softmax(int dim) const {}
-  Tensor softmax(const Tensor& tensor, int dim) {}
+  Tensor sum(const Tensor& tensor, int dim, bool keepdims) {
+    return tensor.sum(dim, keepdims);
+  }
+
+  std::pair<Tensor, Tensor> Tensor::max(int dim, bool keepdims) const {
+    dim = wrap_dim(dim, this->dim());
+    if (shape_[dim] == 0) {
+      throw std::runtime_error("max expects non-empty reduction dim");
+    }
+
+    shape_t out_shape = reduction_shape(shape_, dim, keepdims);
+    Tensor values(out_shape);
+    Tensor indices(out_shape);
+
+    for (size_t i = 0; i < values.num_; ++i) {
+      shape_t out_coord = get_index(i, out_shape);
+      shape_t coord = reduction_input_coord(out_coord, this->dim(), dim, 0, keepdims);
+
+      dtype best_value = storage_[get_offset(coord)];
+      int best_index = 0;
+
+      for (int j = 1; j < shape_[dim]; ++j) {
+        coord[dim] = j;
+        dtype value = storage_[get_offset(coord)];
+        if (value > best_value) {
+          best_value = value;
+          best_index = j;
+        }
+      }
+
+      values.data_at(i) = best_value;
+      indices.data_at(i) = static_cast<dtype>(best_index);
+    }
+
+    return {values, indices};
+  }
+
+  std::pair<Tensor, Tensor> max(const Tensor& tensor, int dim, bool keepdims) {
+    return tensor.max(dim, keepdims);
+  }
+
+  Tensor Tensor::softmax(int dim) const {
+    dim = wrap_dim(dim, this->dim());
+    Tensor max_values = max(dim, true).first;
+    Tensor shifted = *this - max_values;
+    Tensor exps = shifted.exp();
+    return exps / exps.sum(dim, true);
+  }
+  Tensor softmax(const Tensor& tensor, int dim) {
+    return tensor.softmax(dim);
+  }
 
   /*
     helper constructor
   */
 
-  Tensor Tensor::ones_like() const {}
-  Tensor Tensor::zeros_like() const {}
-  Tensor Tensor::randn_like() const {}
-  Tensor Tensor::empty_like() const {}
+  Tensor Tensor::ones_like() const {
+    return ones(shape_);
+  }
+  Tensor Tensor::zeros_like() const {
+    return zeros(shape_);
+  }
+  Tensor Tensor::randn_like() const {
+    return randn(shape_);
+  }
+  Tensor Tensor::empty_like() const {
+    return empty(shape_);
+  }
 
   /*
     shape manipulation
@@ -937,30 +1154,132 @@ size_t Tensor::get_offset(const shape_t& coord) const {
   /*
     helper constructors
   */
-  Tensor to_singleton_tensor(dtype value, int dim) {}
+  Tensor to_singleton_tensor(dtype value, int dim) {
+    if (dim < 0) {
+      throw std::runtime_error("invalid dim");
+    }
+    return Tensor(shape_t(dim, 1), value);
+  }
 
-  Tensor ones(const shape_t& shape) {}
-  Tensor ones_like(const Tensor& ref) {}
+  Tensor ones(const shape_t& shape) {
+    return Tensor(shape, 1.0f);
+  }
+  Tensor ones_like(const Tensor& ref) {
+    return ones(ref.get_shape());
+  }
 
-  Tensor zeros(const shape_t& shape) {}
-  Tensor zeros_like(const Tensor& ref) {}
+  Tensor zeros(const shape_t& shape) {
+    return Tensor(shape, 0.0f);
+  }
+  Tensor zeros_like(const Tensor& ref) {
+    return zeros(ref.get_shape());
+  }
 
-  Tensor randn(const shape_t& shape) {}
-  Tensor randn_like(const Tensor& ref) {}
+  Tensor randn(const shape_t& shape) {
+    return Tensor(shape, []() {
+      return random::randn(random::mt19937_rng, 0.0f, 1.0f);
+    });
+  }
+  Tensor randn_like(const Tensor& ref) {
+    return randn(ref.get_shape());
+  }
 
-  Tensor empty(const shape_t& shape) {}
-  Tensor empty_like(const Tensor& ref) {}
+  Tensor empty(const shape_t& shape) {
+    return Tensor(shape);
+  }
+  Tensor empty_like(const Tensor& ref) {
+    return empty(ref.get_shape());
+  }
 
-  Tensor arange(dtype start, dtype end, dtype step) {}
+  Tensor arange(dtype start, dtype end, dtype step) {
+    if (step == 0) {
+      throw std::runtime_error("step must be non-zero");
+    }
 
-  Tensor range(dtype start, dtype end, dtype step) {}
+    vec<dtype> data;
+    if (step > 0) {
+      for (dtype value = start; value < end; value += step) {
+        data.push_back(value);
+      }
+    } else {
+      for (dtype value = start; value > end; value += step) {
+        data.push_back(value);
+      }
+    }
 
-  Tensor linspace(dtype start, dtype end, int num_steps) {}
-  
+    return Tensor({static_cast<int>(data.size())}, data);
+  }
+
+  Tensor range(dtype start, dtype end, dtype step) {
+    if (step == 0) {
+      throw std::runtime_error("step must be non-zero");
+    }
+
+    vec<dtype> data;
+    if (step > 0) {
+      for (dtype value = start; value <= end; value += step) {
+        data.push_back(value);
+      }
+    } else {
+      for (dtype value = start; value >= end; value += step) {
+        data.push_back(value);
+      }
+    }
+
+    return Tensor({static_cast<int>(data.size())}, data);
+  }
+
+  Tensor linspace(dtype start, dtype end, int num_steps) {
+    if (num_steps < 0) {
+      throw std::runtime_error("num_steps must be non-negative");
+    }
+
+    Tensor out(shape_t{num_steps});
+    if (num_steps == 0) {
+      return out;
+    }
+    if (num_steps == 1) {
+      out.data_at(0) = start;
+      return out;
+    }
+
+    dtype step = (end - start) / static_cast<dtype>(num_steps - 1);
+    for (int i = 0; i < num_steps; ++i) {
+      out.data_at(i) = start + step * static_cast<dtype>(i);
+    }
+    out.data_at(num_steps - 1) = end;
+    return out;
+  }
+
   /*
     Week3 adds-on
   */
-  Tensor Tensor::mean(int dim, bool keepdims) const {}
+  Tensor Tensor::mean(int dim, bool keepdims) const {
+    dim = wrap_dim(dim, this->dim());
+    if (shape_[dim] == 0) {
+      throw std::runtime_error("mean expects non-empty reduction dim");
+    }
+    return sum(dim, keepdims) / Tensor(static_cast<dtype>(shape_[dim]));
+  }
 
-  Tensor Tensor::var(int dim, bool keepdims, bool unbiased) const {}
+  Tensor Tensor::var(int dim, bool keepdims, bool unbiased) const {
+    dim = wrap_dim(dim, this->dim());
+    if (shape_[dim] == 0) {
+      throw std::runtime_error("var expects non-empty reduction dim");
+    }
+
+    Tensor mean_values = mean(dim, true);
+    Tensor diff = *this - mean_values;
+    Tensor variance_sum = (diff * diff).sum(dim, keepdims);
+    dtype denom = static_cast<dtype>(shape_[dim] - (unbiased ? 1 : 0));
+
+    if (denom <= 0) {
+      for (int i = 0; i < variance_sum.numel(); ++i) {
+        variance_sum.data_at(i) = std::numeric_limits<dtype>::quiet_NaN();
+      }
+      return variance_sum;
+    }
+
+    return variance_sum / Tensor(denom);
+  }
 };
