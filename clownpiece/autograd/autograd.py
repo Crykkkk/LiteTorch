@@ -1,4 +1,8 @@
-from typing import Dict, Iterable, List, Optional, Union, Any
+from collections import deque
+import os
+import queue
+import threading
+from typing import Dict, List, Optional, Union
 
 from clownpiece.tensor import Tensor, ones_like, zeros_like
 from clownpiece.utils_ import wrap_tuple
@@ -42,11 +46,16 @@ class Edge():
       # your implement here
 
       # case 1: tensor is not a leaf tensor -> use it's grad_fn and output_nr
+        if tensor.grad_fn is not None:
+            return Edge(tensor.output_nr, tensor.grad_fn)
 
       # case 2: tensor is a leaf tensor and requires grad -> AccumulateGrad Function
+        if tensor.requires_grad:
+            from clownpiece.autograd.function import AccumulateGrad
+            return Edge(0, AccumulateGrad(tensor))
 
       # case 3: tensor is a leaf tensor and requires no grad -> node = None
-      pass
+        return Edge(0, None)
 
 class GraphRoot(Node):
     """
@@ -55,39 +64,47 @@ class GraphRoot(Node):
 
     def __init__(self, tensor: Tensor, grad: Tensor):
       # your implement here
-
+      super().__init__()
       # step1. store the grad
+      self.grad = grad
+      self.tensor = tensor
       # step2. create a single edge points to tensor.grad_fn
-      pass
+      self.next_edges = [Edge.gradient_edge(tensor)]
     
     def run(self, *args, **kargs):
-      # your implement here
-
-      # step1. return the stored grad
-      pass
+      return self.grad
 
 class NodeTask():
-    """
-    NodeTask wraps a Node and all its input. 
-    It's a ready-to-run Node in GraphTask.
-    """
+   """
+   NodeTask wraps a Node and all its input. 
+   It's a ready-to-run Node in GraphTask.
+   """
 
-    base: "GraphTask"
-    node: Node
-    inputs: List[Tensor]
-    
-    def __init__(self, node: Node, inputs: List[Tensor], base: "GraphTask"):
-        self.base = base
-        self.node = node
-        self.inputs = inputs
-        
-    def run(self):
-        # your implement here
+   base: "GraphTask"
+   node: Node
+   inputs: List[Tensor]
+   
+   def __init__(self, node: Node, inputs: List[Tensor], base: "GraphTask"):
+      self.base = base
+      self.node = node
+      self.inputs = inputs
+      
+   def run(self):
+      # your implement here
 
-        # step1. run the node with inputs
+      # step1. run the node with inputs
+      grad_inputs = self.node.run(*self.inputs)
+      grad_inputs = wrap_tuple(grad_inputs)
 
-        # step2. fill the input buffer in GraphTask
-        pass
+      # step2. fill the input buffer in GraphTask
+      for grad_input, edge in zip(grad_inputs, self.node.next_edges):
+         if edge.node is not None and grad_input is not None:
+               self.base.fill_input(
+                  node=edge.node,
+                  input_grad=grad_input,
+                  input_nr=edge.input_nr,
+               )
+      # 这个地方本来理解错了抽象结构，而且没用后面的轮子
 
 
 class GraphTask():
@@ -112,50 +129,144 @@ class GraphTask():
         self.nodes = []
         self.dependencies = {}
         self.inputs_buffer = {}
+        self.lock = threading.Lock()
         self._construct_graph()
         
     # helper function to assign node_id and initialize self.nodes, dependencies and inputs_buffer
+
     def _construct_graph(self):
-        # your implement here
-        pass
+        pending = deque()
+        visited = set()
+
+        def add_node(node):
+            visited.add(id(node))
+            node.node_id = len(self.nodes)
+            self.nodes.append(node)
+            self.dependencies[node] = 0
+            self.inputs_buffer[node] = []
+            pending.append(node)
+
+        for root in self.roots:
+            if id(root) not in visited:
+                add_node(root)
+
+        while pending:
+            node = pending.popleft()
+
+            for edge in node.next_edges:
+                target = edge.node
+                if target is None:
+                    continue
+
+                if id(target) not in visited:
+                    add_node(target)
+
+                self.dependencies[target] += 1
+
+                buffer = self.inputs_buffer[target]
+                while len(buffer) <= edge.input_nr:
+                    buffer.append(None)
         
     # execute
     def run(self):
-        # your implement here
-        pass
+        return self._run_multi_thread()
 
     # for debug
     def _run_single_thread(self):
-        # your implement here
-
         # perform topological sort to execute the graph
+        ready = deque(
+            NodeTask(root, [], self)
+            for root in self.roots
+        )
+        while ready:
+            task = ready.popleft()
+            task.run()  
 
-        # while queue is not empty:
-        # 1. node_task = queue.pop()
-        # 2. node_task.run()
-        # 3. decrement dependencies count for target nodes of outbound edges
-        # 4. enqueue a new NodeTask if dependencies drops to zero. (remember to delete the node in inputs_buffer to release memory.)
-        pass
+            for edge in task.node.next_edges:
+                target = edge.node
+                if target is None:
+                    continue
+
+                self.dependencies[target] -= 1
+
+                if self.dependencies[target] == 0:
+                    inputs = self.inputs_buffer.pop(target)
+                    ready.append(NodeTask(target, inputs, self))
 
     # for production
     def _run_multi_thread(self):
-        # your implement here
+        ready = queue.Queue()
 
-        # step1. maintain a shared ready queue for NodeTasks
+        for root in self.roots:
+            ready.put(NodeTask(root, [], self))
 
-        # step2. def a worker function, similar to _run_single_thread.
-        # be careful: do not use `while queue is not empty` as exit condition directly. (why?)
+        worker_count = min(len(self.nodes), os.cpu_count() or 1)
+        errors = []
 
-        # step3. spawn multiple worker threads.
+        def worker():
+            while True:
+                task = ready.get()
 
-        # step4. wait for threads to join.
-        pass
+                try:
+                    if task is None:
+                        return
+
+                    task.run()
+                    new_tasks = []
+
+                    with self.lock:
+                        for edge in task.node.next_edges:
+                            target = edge.node
+                            if target is None:
+                                continue
+
+                            self.dependencies[target] -= 1
+
+                            if self.dependencies[target] == 0:
+                                inputs = self.inputs_buffer.pop(target)
+                                new_tasks.append(NodeTask(target, inputs, self))
+
+                    for new_task in new_tasks:
+                        ready.put(new_task)
+
+                except BaseException as error:
+                    with self.lock:
+                        errors.append(error)
+                finally:
+                    ready.task_done()
+
+        workers = [
+            threading.Thread(target=worker)
+            for _ in range(worker_count)
+        ]
+
+        for thread in workers:
+            thread.start()
+
+        ready.join()
+
+        for _ in workers:
+            ready.put(None)
+
+        for thread in workers:
+            thread.join()
+
+        if errors:
+            raise errors[0]
                     
     # accumulate input_grad to self.inputs_buffer[node][input_nr]
     def fill_input(self, node: Node, input_grad: Tensor, input_nr: int):
-        # your implement here
+        with self.lock:
+            buffer = self.inputs_buffer[node]
 
-        pass
+            while len(buffer) <= input_nr:
+                buffer.append(None)
+
+            if buffer[input_nr] is None:
+                buffer[input_nr] = input_grad
+            else:
+                buffer[input_nr] = buffer[input_nr] + input_grad
+        # 跟之前类似，区分初始化和累加
 
 
 """

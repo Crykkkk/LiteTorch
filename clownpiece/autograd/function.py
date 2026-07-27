@@ -4,6 +4,7 @@
 
 from typing import List, Union
 import copy
+import threading
 
 from clownpiece.tensor import Tensor, zeros, zeros_like
 from clownpiece.autograd.autograd import Node, Edge
@@ -55,23 +56,42 @@ class Function(Node):
       # your implement here
 
       # step 1. initialize self.ctx and populate self.next_edges
+      self.ctx = Context()
+      self.next_edges = [
+          Edge.gradient_edge(input)
+          for input in args
+          if isinstance(input, Tensor)
+      ]
+      # 用了列表表示，这里的 args 就是函数的 operand
 
       # step 2. outputs = self.forward(...) with no_grad
+      with no_grad():
+      # 这里第一次用 with，no grad 是 context manager 所以可以这样实现局部状态设置
+         outputs = self.forward(self.ctx, *args, **kwargs)
+         # 为什么这里可以用 kwargs？虽然基类写的是 forward(ctx, *args) 但这只是抽象占位；子类可以定义自己的关键字参数。
 
       # step 3. set grad_fn for outputs to self
+      # output 的其他参数似乎应该让 forward 实现，另外 wrap tuple 也让 forward 他们实现
+      outputs = wrap_tuple(outputs)
+      for output_nr, output in enumerate(outputs):
+          if isinstance(output, Tensor):
+              output.requires_grad = True
+              output.grad_fn = self
+              output.output_nr = output_nr
 
       # step 4. return outputs
-
-      pass
+      return outputs[0] if len(outputs) == 1 else outputs
     
     # run backward pass
     def run(self, *args):
       # your implement here
 
       # step 1. grad_inputs = self.backward(...) with no_grad
+      with no_grad():
+         grad_inputs = self.backward(self.ctx, *args)
 
       # step 2. return grad_inputs
-      pass
+         return grad_inputs
 
 class AccumulateGrad(Function):
     """
@@ -81,19 +101,28 @@ class AccumulateGrad(Function):
     """
     def __init__(self, input: Tensor):
       # your implement here
-
-      pass
+      super().__init__()
+      self.input_tensor = input
+      if not hasattr(input, "_grad_lock"):
+          input._grad_lock = threading.Lock()
+      self.lock = input._grad_lock
     
     # this forward should never be called
     @staticmethod
     def forward(ctx: Context):
         return None
     
-    @staticmethod
-    def backward(ctx: Context, output_grad: Tensor):
-      # your implement here
-      
-      pass
+    def backward(self, ctx: Context, output_grad: Tensor):
+        with self.lock:
+            if self.input_tensor.grad is None:
+                self.input_tensor.grad = output_grad
+            else:
+                self.input_tensor.grad = (
+                    self.input_tensor.grad + output_grad
+                )
+
+        return None
+          
 
 """
     Clone Contiguous

@@ -533,12 +533,13 @@ class Tensor(TensorBase):
       requires_grad = is_grad_enabled()
     
     self.requires_grad = requires_grad
-  # """
-  #   Other
-  # """
-  # def backward(self, grad: Optional["Tensor"]=None):
-  #   from clownpiece.autograd.autograd import backward
-  #   backward(self, grad)
+
+  """
+    Other
+  """
+  def backward(self, grad: Optional["Tensor"]=None):
+    from clownpiece.autograd.autograd import backward
+    backward(self, grad)
       
   # def requires_grad_(self, requires_grad:bool=None):
   #   if requires_grad is None:
