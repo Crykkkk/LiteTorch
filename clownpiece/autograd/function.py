@@ -140,11 +140,11 @@ class Clone(Function):
 class Contiguous(Function):
     @staticmethod
     def forward(ctx: Context, input: Tensor):
-        pass
+        return input.contiguous()
     
     @staticmethod
     def backward(ctx: Context, grad_output: Tensor):
-        pass
+        return grad_output
     
 """
     Subscriptor
@@ -153,11 +153,16 @@ class Contiguous(Function):
 class Subscriptor(Function):
     @staticmethod
     def forward(ctx: Context, input: Tensor, index_or_slice: Union[int, slice, List[int], List[slice]]):
-        pass
+        ctx.input_shape = input.shape
+        ctx.index_or_slice = index_or_slice
+        return input[index_or_slice]
+    # context 其实就是一个留存内容的容器
     
     @staticmethod
     def backward(ctx: Context, grad_output: Tensor):
-        pass
+        grad_input = zeros(ctx.input_shape)
+        grad_input[ctx.index_or_slice].copy_(grad_output)
+        return grad_input, None
     
 """
     Element-wise Binary and Unary Operators
@@ -166,162 +171,233 @@ class Subscriptor(Function):
 class Neg(Function):
     @staticmethod
     def forward(ctx: Context, input: Tensor):
-        pass
+        return -input
     
     @staticmethod
     def backward(ctx: Context, grad_output: Tensor):
-        pass
+        return -grad_output
 
 # backward method for broadcast
 def reduce_broadcast(grad_output: Tensor, input_shape: List[int], output_shape: List[int], end_dim: int = 0) -> Tensor:
   # end_dim argument is for matmul, which only broadcasts dim <= dim() - 2
-  pass
+  input_shape = list(input_shape)
+  output_shape = list(output_shape)
+
+  if len(input_shape) > len(output_shape):
+      raise ValueError("input shape cannot have more dimensions than output shape")
+
+  padded_dims = len(output_shape) - len(input_shape)
+  padded_input_shape = [1] * padded_dims + input_shape
+  broadcast_dim_count = len(output_shape) - end_dim
+
+  reduce_dims = [
+      dim
+      for dim in range(broadcast_dim_count)
+      if dim < padded_dims
+      or (
+          padded_input_shape[dim] == 1
+          and output_shape[dim] != 1
+      )
+  ]
+
+  grad_input = grad_output
+  for dim in reduce_dims:
+      grad_input = grad_input.sum(dim, keepdims=True)
+
+  if list(grad_input.shape) != input_shape:
+      grad_input = grad_input.reshape(input_shape)
+
+  return grad_input
 
 # binary op forward decorator
 def binary_op_forward_wrapper(forward_impl):
   # save input shapes into ctx
   # call forward_impl
-  pass
+  def wrapped_forward(ctx: Context, input1: Tensor, input2: Tensor):
+      ctx.input_shapes = [list(input1.shape), list(input2.shape)]
+      output = forward_impl(ctx, input1, input2)
+      ctx.output_shape = list(output.shape)
+      return output
+
+  return wrapped_forward
 
 # binary op backward decorator
 def binary_op_backward_wrapper(backward_impl):
   # call backward_impl to get grad_inputs_broadcasted
   # call reduce_broadcast to get grad_inputs
-  pass
+  def wrapped_backward(ctx: Context, grad_output: Tensor):
+      grad_inputs = wrap_tuple(backward_impl(ctx, grad_output))
+      return tuple(
+          reduce_broadcast(grad_input, input_shape, ctx.output_shape)
+          for grad_input, input_shape in zip(grad_inputs, ctx.input_shapes)
+      )
+
+  return wrapped_backward
 
 class Add(Function):
     @staticmethod
     @binary_op_forward_wrapper
     def forward(ctx: Context, input1: Tensor, input2: Tensor):
-        pass
+        return input1 + input2
     
     @staticmethod
     @binary_op_backward_wrapper
     def backward(ctx: Context, grad_output: Tensor):
-        pass
+        return grad_output, grad_output
     
 class Sub(Function):
     @staticmethod
     @binary_op_forward_wrapper
     def forward(ctx: Context, input1: Tensor, input2: Tensor):
-        pass
+        return input1 - input2
     
     @staticmethod
     @binary_op_backward_wrapper
     def backward(ctx: Context, grad_output: Tensor):
-        pass
+        return grad_output, -grad_output
     
 class Mul(Function):
     @staticmethod
     @binary_op_forward_wrapper
     def forward(ctx: Context, input1: Tensor, input2: Tensor):
-        pass
+        ctx.save_for_backward(input1, input2)
+        return input1 * input2
     
     @staticmethod
     @binary_op_backward_wrapper
     def backward(ctx, grad_output):
-        pass
+        input1, input2 = ctx.get_saved_tensors()
+        return grad_output * input2, grad_output * input1
     
 class Div(Function):
     @staticmethod
     @binary_op_forward_wrapper
     def forward(ctx: Context, input1: Tensor, input2: Tensor):
-        pass
+        ctx.save_for_backward(input1, input2)
+        return input1 / input2
     
     @staticmethod
     @binary_op_backward_wrapper
     def backward(ctx, grad_output):
-        pass
+        input1, input2 = ctx.get_saved_tensors()
+        grad_input1 = grad_output / input2
+        grad_input2 = -grad_output * input1 / input2.pow(2)
+        return grad_input1, grad_input2
     
 class Sign(Function):
     @staticmethod
     def forward(ctx: Context, input: Tensor):
-        pass
+        return input.sign()
     
     @staticmethod
     def backward(ctx: Context, grad_output: Tensor):
-        pass
+        return zeros_like(grad_output)
     
 class Abs(Function):
     @staticmethod
     def forward(ctx: Context, input: Tensor):
-        pass
+        ctx.save_for_backward(input)
+        return input.abs()
     
     @staticmethod
     def backward(ctx: Context, grad_output: Tensor):
-        pass
+        input, = ctx.get_saved_tensors()
+        return grad_output * input.sign()
     
 class Sin(Function):
     @staticmethod
     def forward(ctx: Context, input: Tensor):
-        pass
+        ctx.save_for_backward(input)
+        return input.sin()
         
     @staticmethod
     def backward(ctx: Context, grad_output: Tensor):
-        pass
+        input, = ctx.get_saved_tensors()
+        return grad_output * input.cos()
 
 class Cos(Function):
     @staticmethod
     def forward(ctx: Context, input: Tensor):
-        pass
+        ctx.save_for_backward(input)
+        return input.cos()
     
     @staticmethod
     def backward(ctx: Context, grad_output: Tensor):
-        pass
+        input, = ctx.get_saved_tensors()
+        return -grad_output * input.sin()
 
 class Tanh(Function):
     @staticmethod
     def forward(ctx: Context, input: Tensor):
-        pass
+        output = input.tanh()
+        ctx.save_for_backward(output)
+        return output
     
     @staticmethod
     def backward(ctx: Context, grad_output: Tensor):
-        pass
+        output, = ctx.get_saved_tensors()
+        return grad_output * (1 - output.pow(2))
 
 class Clamp(Function):
     @staticmethod
     def forward(ctx: Context, input: Tensor, min_val: float, max_val: float):
-        pass
+        ctx.save_for_backward(input)
+        ctx.min_val = min_val
+        ctx.max_val = max_val
+        return input.clamp(min_val, max_val)
     
     @staticmethod
     def backward(ctx: Context, grad_output: Tensor):
-        pass
+        input, = ctx.get_saved_tensors()
+        in_range = (input > ctx.min_val) * (input < ctx.max_val)
+        return grad_output * in_range
 
 class Log(Function):
     @staticmethod
     def forward(ctx: Context, input: Tensor):
-        pass
+        ctx.save_for_backward(input)
+        return input.log()
     
     @staticmethod
     def backward(ctx: Context, grad_output: Tensor):
-        pass
+        input, = ctx.get_saved_tensors()
+        return grad_output / input
 
 class Exp(Function):
     @staticmethod
     def forward(ctx: Context, input: Tensor):
-        pass
+        output = input.exp()
+        ctx.save_for_backward(output)
+        return output
     
     @staticmethod
     def backward(ctx: Context, grad_output: Tensor):
-        pass
+        output, = ctx.get_saved_tensors()
+        return grad_output * output
 
 class Pow(Function):
     @staticmethod
     def forward(ctx: Context, input: Tensor, exponent: float): 
-        pass
+        ctx.save_for_backward(input)
+        ctx.exponent = exponent
+        return input.pow(exponent)
     
     @staticmethod
     def backward(ctx: Context, grad_output: Tensor):
-        pass
+        input, = ctx.get_saved_tensors()
+        return grad_output * ctx.exponent * input.pow(ctx.exponent - 1)
     
 class Sqrt(Function):
     @staticmethod
     def forward(ctx: Context, input: Tensor):
-        pass
+        output = input.sqrt()
+        ctx.save_for_backward(output)
+        return output
     
     @staticmethod
     def backward(ctx: Context, grad_output: Tensor):
-        pass
+        output, = ctx.get_saved_tensors()
+        return grad_output / (2 * output)
     
 """
     Matrix Multiplication

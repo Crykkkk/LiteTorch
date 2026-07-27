@@ -557,111 +557,111 @@ class Tensor(TensorBase):
   # """
   #   Part 1
   # """
-  # @tensor_op('clone', 'Clone')
-  # def clone(self, FunctionClass=None)->"Tensor":
-  #   return FunctionClass().apply(self)
+  @tensor_op('clone', 'Clone')
+  def clone(self, FunctionClass=None)->"Tensor":
+    return FunctionClass().apply(self)
+  # 这部分就实现了两个分支
 
   
-  # @tensor_op('contiguous', 'Contiguous')
-  # def contiguous(self, FunctionClass=None)->"Tensor":
-  #   return FunctionClass().apply(self)
+  @tensor_op('contiguous', 'Contiguous')
+  def contiguous(self, FunctionClass=None)->"Tensor":
+    return FunctionClass().apply(self)
   
-  # @tensor_op('__getitem__', 'Subscriptor')
-  # def __getitem__(self, index, FunctionClass=None)->"Tensor":
-  #   return FunctionClass().apply(self, index)
+  @tensor_op('__getitem__', 'Subscriptor')
+  def __getitem__(self, index, FunctionClass=None)->"Tensor":
+    return FunctionClass().apply(self, index)
     
   # """
   #   Part 2
   # """
-  # @tensor_op('__neg__', 'Neg')
-  # def __neg__(self, FunctionClass=None)->"Tensor":
-  #   return FunctionClass().apply(self)
+  @tensor_op('__neg__', 'Neg')
+  def __neg__(self, FunctionClass=None)->"Tensor":
+    return FunctionClass().apply(self)
   
-  # @tensor_op('sign', 'Sign')
-  # def sign(self, FunctionClass=None)->"Tensor":
-  #   return FunctionClass().apply(self)
+  @tensor_op('sign', 'Sign')
+  def sign(self, FunctionClass=None)->"Tensor":
+    return FunctionClass().apply(self)
   
-  # @tensor_op('abs', 'Abs')
-  # def abs(self, FunctionClass=None)->"Tensor":
-  #   return FunctionClass().apply(self) 
+  @tensor_op('abs', 'Abs')
+  def abs(self, FunctionClass=None)->"Tensor":
+    return FunctionClass().apply(self) 
   
-  # @tensor_op('sin', 'Sin')
-  # def sin(self, FunctionClass=None)->"Tensor":
-  #   return FunctionClass().apply(self)
+  @tensor_op('sin', 'Sin')
+  def sin(self, FunctionClass=None)->"Tensor":
+    return FunctionClass().apply(self)
   
-  # @tensor_op('cos', 'Cos')
-  # def cos(self, FunctionClass=None)->"Tensor":
-  #   return FunctionClass().apply(self)
+  @tensor_op('cos', 'Cos')
+  def cos(self, FunctionClass=None)->"Tensor":
+    return FunctionClass().apply(self)
   
-  # @tensor_op('tanh', 'Tanh')
-  # def tanh(self, FunctionClass=None)->"Tensor":
-  #   return FunctionClass().apply(self)
+  @tensor_op('tanh', 'Tanh')
+  def tanh(self, FunctionClass=None)->"Tensor":
+    return FunctionClass().apply(self)
   
-  # @tensor_op('clamp', 'Clamp')
-  # def clamp(self, min_val, max_val, FunctionClass=None)->"Tensor":
-  #   return FunctionClass().apply(self, min_val, max_val)
+  @tensor_op('clamp', 'Clamp')
+  def clamp(self, min_val, max_val, FunctionClass=None)->"Tensor":
+    return FunctionClass().apply(self, min_val, max_val)
 
 
-  # @tensor_op('log', 'Log')
-  # def log(self, FunctionClass=None)->"Tensor":
-  #   return FunctionClass().apply(self)
+  @tensor_op('log', 'Log')
+  def log(self, FunctionClass=None)->"Tensor":
+    return FunctionClass().apply(self)
   
-  # @tensor_op('exp', 'Exp')
-  # def exp(self, FunctionClass=None)->"Tensor":
-  #   return FunctionClass().apply(self)
+  @tensor_op('exp', 'Exp')
+  def exp(self, FunctionClass=None)->"Tensor":
+    return FunctionClass().apply(self)
   
-  # @tensor_op('pow', 'Pow')
-  # def pow(self, exponent, FunctionClass=None)->"Tensor":
-  #   return FunctionClass().apply(self, exponent)
+  @tensor_op('pow', 'Pow')
+  def pow(self, exponent, FunctionClass=None)->"Tensor":
+    return FunctionClass().apply(self, exponent)
 
-  # @tensor_op('sqrt', 'Sqrt')
-  # def sqrt(self, FunctionClass=None)->"Tensor":
-  #   return FunctionClass().apply(self)
+  @tensor_op('sqrt', 'Sqrt')
+  def sqrt(self, FunctionClass=None)->"Tensor":
+    return FunctionClass().apply(self)
   
   # """
   #   Part 3
   # """
   
-  # @tensor_op('__add__', 'Add')
-  # @scalar_to_tensor
-  # def __add__(self, other, FunctionClass=None)->"Tensor":
-  #   return FunctionClass().apply(self, other)
+  @tensor_op('__add__', 'Add')
+  @scalar_to_tensor
+  def __add__(self, other, FunctionClass=None)->"Tensor":
+    return FunctionClass().apply(self, other)
   
-  # @tensor_op('__radd__', 'Add')
-  # @scalar_to_tensor
-  # def __radd__(self, other, FunctionClass=None)->"Tensor":
-  #   return FunctionClass().apply(other, self)
+  @tensor_op('__radd__', 'Add')
+  @scalar_to_tensor
+  def __radd__(self, other, FunctionClass=None)->"Tensor":
+    return FunctionClass().apply(other, self)
 
-  # @tensor_op('__sub__', 'Sub')
-  # @scalar_to_tensor
-  # def __sub__(self, other, FunctionClass=None)->"Tensor":
-  #   return FunctionClass().apply(self, other)
+  @tensor_op('__sub__', 'Sub')
+  @scalar_to_tensor
+  def __sub__(self, other, FunctionClass=None)->"Tensor":
+    return FunctionClass().apply(self, other)
   
-  # @tensor_op('__rsub__', 'Sub')
-  # @scalar_to_tensor
-  # def __rsub__(self, other, FunctionClass=None)->"Tensor":
-  #   return FunctionClass().apply(other, self)
+  @tensor_op('__rsub__', 'Sub')
+  @scalar_to_tensor
+  def __rsub__(self, other, FunctionClass=None)->"Tensor":
+    return FunctionClass().apply(other, self)
   
-  # @tensor_op('__mul__', 'Mul')
-  # @scalar_to_tensor
-  # def __mul__(self, other, FunctionClass=None)->"Tensor":
-  #   print("Tensor __mul__ called with other:", other)
-  #   return FunctionClass().apply(self, other)
+  @tensor_op('__mul__', 'Mul')
+  @scalar_to_tensor
+  def __mul__(self, other, FunctionClass=None)->"Tensor":
+    return FunctionClass().apply(self, other)
     
-  # @tensor_op('__rmul__', 'Mul')
-  # @scalar_to_tensor
-  # def __rmul__(self, other, FunctionClass=None)->"Tensor":
-  #   return FunctionClass().apply(other, self)
+  @tensor_op('__rmul__', 'Mul')
+  @scalar_to_tensor
+  def __rmul__(self, other, FunctionClass=None)->"Tensor":
+    return FunctionClass().apply(other, self)
 
-  # @tensor_op('__truediv__', 'Div')
-  # @scalar_to_tensor
-  # def __truediv__(self, other, FunctionClass=None)->"Tensor":
-  #   return FunctionClass().apply(self, other)
+  @tensor_op('__truediv__', 'Div')
+  @scalar_to_tensor
+  def __truediv__(self, other, FunctionClass=None)->"Tensor":
+    return FunctionClass().apply(self, other)
   
-  # @tensor_op('__rtruediv__', 'Div')
-  # @scalar_to_tensor
-  # def __rtruediv__(self, other, FunctionClass=None)->"Tensor":
-  #   return FunctionClass().apply(other, self)
+  @tensor_op('__rtruediv__', 'Div')
+  @scalar_to_tensor
+  def __rtruediv__(self, other, FunctionClass=None)->"Tensor":
+    return FunctionClass().apply(other, self)
   
   # """
   # Part 4
