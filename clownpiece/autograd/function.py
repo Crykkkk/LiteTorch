@@ -406,47 +406,218 @@ class Sqrt(Function):
 class MatMul(Function):
     @staticmethod
     def forward(ctx: Context, input1: Tensor, input2: Tensor):
-        pass
+        ctx.save_for_backward(input1, input2)
+        ctx.input1_was_vector = input1.dim() == 1
+        ctx.input2_was_vector = input2.dim() == 1
+        return input1.matmul(input2)
     
     @staticmethod
     def backward(ctx: Context, grad_output: Tensor):
-        pass
+        input1, input2 = ctx.get_saved_tensors()
+
+        input1_matrix = (
+            input1.unsqueeze(0)
+            if ctx.input1_was_vector
+            else input1
+        )
+        input2_matrix = (
+            input2.unsqueeze(-1)
+            if ctx.input2_was_vector
+            else input2
+        )
+
+        if ctx.input1_was_vector and ctx.input2_was_vector:
+            grad_output_matrix = grad_output.reshape([1, 1])
+        elif ctx.input1_was_vector:
+            grad_output_matrix = grad_output.unsqueeze(-2)
+        elif ctx.input2_was_vector:
+            grad_output_matrix = grad_output.unsqueeze(-1)
+        else:
+            grad_output_matrix = grad_output
+
+        grad_input1 = grad_output_matrix.matmul(
+            input2_matrix.transpose(-1, -2)
+        )
+        grad_input2 = input1_matrix.transpose(-1, -2).matmul(
+            grad_output_matrix
+        )
+
+        grad_input1 = reduce_broadcast(
+            grad_input1,
+            input1_matrix.shape,
+            grad_input1.shape,
+            end_dim=2,
+        )
+        grad_input2 = reduce_broadcast(
+            grad_input2,
+            input2_matrix.shape,
+            grad_input2.shape,
+            end_dim=2,
+        )
+
+        if ctx.input1_was_vector:
+            grad_input1 = grad_input1.reshape(input1.shape)
+        if ctx.input2_was_vector:
+            grad_input2 = grad_input2.reshape(input2.shape)
+
+        return grad_input1, grad_input2
 
 """
     Reduction and Normalization Operations
 """
 
 def reduce_forward_wrapper(forward_impl):
-    pass
+    def wrapped_forward(
+        ctx: Context,
+        input: Tensor,
+        dim,
+        keepdims: bool = False,
+        *args,
+        **kwargs,
+    ):
+        ctx.input_shape = list(input.shape)
+        ctx.keepdims = keepdims
+        return forward_impl(
+            ctx,
+            input,
+            dim,
+            keepdims,
+            *args,
+            **kwargs,
+        )
+
+    return wrapped_forward
 
 class Sum(Function):
     @staticmethod
     @reduce_forward_wrapper
     def forward(ctx: Context, input: Tensor, dim: Union[int, List[int], None], keepdims: bool = False):
-        pass
+        ndim = input.dim()
+        if dim is None:
+            dims = list(range(ndim))
+        elif isinstance(dim, int):
+            dims = [dim % ndim]
+        elif isinstance(dim, (list, tuple)):
+            dims = [value % ndim for value in dim]
+        else:
+            raise TypeError(
+                f"Expected int, list, tuple or None for dim, got {type(dim).__name__}"
+            )
+
+        if len(set(dims)) != len(dims):
+            raise ValueError("dim contains duplicate dimensions")
+
+        ctx.dims = sorted(dims)
+        return input.sum(ctx.dims, keepdims)
     
     @staticmethod
     def backward(ctx: Context, grad_output: Tensor):
-        pass
+        grad_input = grad_output
+        if not ctx.keepdims:
+            for dim in ctx.dims:
+                grad_input = grad_input.unsqueeze(dim)
+        return grad_input.broadcast_to(ctx.input_shape)
     
 class Max(Function):
     @staticmethod
     @reduce_forward_wrapper
     def forward(ctx: Context, input: Tensor, dim: int, keepdims: bool = False):
-        pass
+        if not isinstance(dim, int):
+            raise TypeError(f"Expected int for dim, got {type(dim).__name__}")
+
+        ctx.dim = dim % input.dim()
+        values, indices = input.max(ctx.dim, keepdims)
+        ctx.save_for_backward(indices)
+        return values, indices
     
     @staticmethod
     def backward(ctx: Context, grad_output: Tensor, grad_indices: Tensor = None):
-        pass
+        indices, = ctx.get_saved_tensors()
+        if not ctx.keepdims:
+            grad_output = grad_output.unsqueeze(ctx.dim)
+            indices = indices.unsqueeze(ctx.dim)
+
+        grad_input = zeros(ctx.input_shape)
+        grad_input.scatter_(ctx.dim, indices, grad_output)
+        return grad_input
     
 class Softmax(Function):
     @staticmethod
     def forward(ctx: Context, input: Tensor, dim: int):
-        pass
-    
+        s = input.softmax(dim)
+        ctx.save_for_backward(s)
+        ctx.dim = dim
+        return s
+
+    @staticmethod
+    def backward(ctx, grad_output):
+        s, = ctx.get_saved_tensors()
+
+        weighted_sum = (grad_output * s).sum(
+            ctx.dim,
+            keepdims=True,
+        )
+
+        return s * (grad_output - weighted_sum)
+
+
+class Mean(Function):
+    @staticmethod
+    @reduce_forward_wrapper
+    def forward(
+        ctx: Context,
+        input: Tensor,
+        dim: int,
+        keepdims: bool = False,
+    ):
+        if not isinstance(dim, int):
+            raise TypeError(f"Expected int for dim, got {type(dim).__name__}")
+        ctx.dim = dim % input.dim()
+        ctx.reduction_size = input.shape[ctx.dim]
+        return input.mean(ctx.dim, keepdims)
+
     @staticmethod
     def backward(ctx: Context, grad_output: Tensor):
-        pass
+        if not ctx.keepdims:
+            grad_output = grad_output.unsqueeze(ctx.dim)
+        return (
+            grad_output.broadcast_to(ctx.input_shape)
+            / ctx.reduction_size
+        )
+
+
+class Var(Function):
+    @staticmethod
+    @reduce_forward_wrapper
+    def forward(
+        ctx: Context,
+        input: Tensor,
+        dim: int,
+        keepdims: bool = False,
+        unbiased: bool = True,
+    ):
+        if not isinstance(dim, int):
+            raise TypeError(f"Expected int for dim, got {type(dim).__name__}")
+
+        ctx.dim = dim % input.dim()
+        ctx.unbiased = unbiased
+        mean = input.mean(ctx.dim, keepdims=True)
+        ctx.save_for_backward(input, mean)
+        return input.var(ctx.dim, keepdims, unbiased)
+
+    @staticmethod
+    def backward(ctx: Context, grad_output: Tensor):
+        input, mean = ctx.get_saved_tensors()
+        if not ctx.keepdims:
+            grad_output = grad_output.unsqueeze(ctx.dim)
+
+        denominator = input.shape[ctx.dim] - int(ctx.unbiased)
+        return (
+            grad_output.broadcast_to(ctx.input_shape)
+            * 2
+            * (input - mean)
+            / denominator
+        )
     
 """
     Shape Manipulation
@@ -455,116 +626,178 @@ class Softmax(Function):
 class Permute(Function):
     @staticmethod
     def forward(ctx: Context, input: Tensor, perm: List[int]):
-        pass
+        ndim = input.dim()
+        normalized_perm = [dim % ndim for dim in perm]
+        if sorted(normalized_perm) != list(range(ndim)):
+            raise ValueError("perm must contain every dimension exactly once")
+
+        inverse_perm = [0] * ndim
+        for output_dim, input_dim in enumerate(normalized_perm):
+            inverse_perm[input_dim] = output_dim
+        ctx.inverse_perm = inverse_perm
+        return input.permute(normalized_perm)
 
     @staticmethod
     def backward(ctx: Context, grad_output: Tensor):
-        pass
+        return grad_output.permute(ctx.inverse_perm)
     
 class Transpose(Function):
     @staticmethod
     def forward(ctx: Context, input: Tensor, dim0: int, dim1: int):
-        pass
+        ctx.dim0 = dim0
+        ctx.dim1 = dim1
+        return input.transpose(dim0, dim1)
     
     @staticmethod
     def backward(ctx: Context, grad_output: Tensor):
-        pass
+        return grad_output.transpose(ctx.dim0, ctx.dim1)
 
 class Reshape(Function):
     @staticmethod
     def forward(ctx: Context, input: Tensor, shape: List[int]):
-        pass
+        ctx.input_shape = list(input.shape)
+        return input.reshape(shape)
     
     @staticmethod
     def backward(ctx: Context, grad_output: Tensor):
-        pass
+        return grad_output.reshape(ctx.input_shape)
     
 class View(Function):
     @staticmethod
     def forward(ctx: Context, input: Tensor, shape: List[int]):
-        pass
+        ctx.input_shape = list(input.shape)
+        return input.view(shape)
     
     @staticmethod
     def backward(ctx: Context, grad_output: Tensor):
-        pass
+        return grad_output.reshape(ctx.input_shape)
     
 class Narrow(Function):
     @staticmethod
     def forward(ctx: Context, input: Tensor, dim: int, start: int, length: int):
-        pass
+        ctx.input_shape = input.shape
+        ctx.dim = dim
+        ctx.start = start
+        ctx.length = length
+        return input.narrow(dim, start, length)
+
     
     @staticmethod
     def backward(ctx: Context, grad_output: Tensor):
-        pass
-    
+        input_shape = ctx.input_shape
+        dim = ctx.dim
+        start = ctx.start 
+        length = ctx.length
+        grad_input = zeros(input_shape)
+        grad_input.narrow(dim, start, length).copy_(grad_output)
+        return grad_input
+
 class Chunk(Function):
     @staticmethod
     def forward(ctx: Context, input: Tensor, chunks: int, dim: int = 0):
-        pass
+        ctx.dim = dim
+        return input.chunk(chunks, dim)
         
     @staticmethod
     def backward(ctx: Context, *grad_outputs: Tensor):
-        pass
+        return Tensor.cat(list(grad_outputs), ctx.dim)
     
 class Split(Function):
     @staticmethod
     def forward(ctx: Context, input: Tensor, split: Union[int, List[int]], dim: int = 0):
-        pass
+        ctx.dim = dim
+        return input.split(split, dim)
 
     @staticmethod
     def backward(ctx: Context, *grad_outputs: Tensor):
-        pass
+        return Tensor.cat(list(grad_outputs), ctx.dim)
     
 class Stack(Function):
     @staticmethod
     def forward(ctx: Context, *inputs: Tensor, dim: int = 0):
-        pass
+        ctx.dim = dim
+        ctx.input_count = len(inputs)
+        return Tensor.stack(list(inputs), dim)
     
     @staticmethod
     def backward(ctx: Context, grad_output: Tensor):
-        pass
+        grad_inputs = grad_output.split([1] * ctx.input_count, ctx.dim)
+        return tuple(
+            grad_input.squeeze(ctx.dim)
+            for grad_input in grad_inputs
+        )
     
 class Cat(Function):
     @staticmethod
     def forward(ctx: Context, *inputs: Tensor, dim: int = 0):
-        pass
+        normalized_dim = dim % inputs[0].dim()
+        ctx.dim = normalized_dim
+        ctx.split_sizes = [
+            input.shape[normalized_dim]
+            for input in inputs
+        ]
+        return Tensor.cat(list(inputs), normalized_dim)
     
     @staticmethod
     def backward(ctx, grad_output: Tensor):
-        pass
+        return tuple(
+            grad_output.split(ctx.split_sizes, ctx.dim)
+        )
         
 class Squeeze(Function):
     @staticmethod
     def forward(ctx: Context, input: Tensor, dim: int = 0):
-        pass
+        ctx.input_shape = list(input.shape)
+        return input.squeeze(dim)
     
     @staticmethod
     def backward(ctx: Context, grad_output: Tensor):    
-        pass
+        return grad_output.reshape(ctx.input_shape)
     
 class Unsqueeze(Function):
     @staticmethod
     def forward(ctx: Context, input: Tensor, dim: int = 0):
-        pass
+        ctx.input_shape = list(input.shape)
+        return input.unsqueeze(dim)
     
     @staticmethod
     def backward(ctx: Context, grad_output: Tensor):
-        pass
+        return grad_output.reshape(ctx.input_shape)
     
 class BroadcastTo(Function):
     @staticmethod
     def forward(ctx: Context, input: Tensor, shape: List[int]):
-        pass
+        ctx.input_shape = list(input.shape)
+        output = input.broadcast_to(shape)
+        ctx.output_shape = list(output.shape)
+        return output
     
     @staticmethod
     def backward(ctx: Context, grad_output: Tensor):
-        pass
+        return reduce_broadcast(
+            grad_output,
+            ctx.input_shape,
+            ctx.output_shape,
+        )
     
 class Broadcast(Function):
     @staticmethod
     def forward(ctx: Context, *inputs: Tensor):
-        pass
+        ctx.input_shapes = [list(input.shape) for input in inputs]
+        outputs = Tensor.broadcast(list(inputs))
+        ctx.output_shape = list(outputs[0].shape)
+        return outputs
     
     @staticmethod
     def backward(ctx: Context, *grad_outputs: Tensor):
-        pass
+        return tuple(
+            reduce_broadcast(
+                grad_output,
+                input_shape,
+                ctx.output_shape,
+            )
+            for grad_output, input_shape in zip(
+                grad_outputs,
+                ctx.input_shapes,
+            )
+        )

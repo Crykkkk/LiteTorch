@@ -174,6 +174,8 @@ class TensorBase:
   
   @classmethod
   def broadcast(cls, *inputs: "TensorBase"):
+    if len(inputs) == 1 and isinstance(inputs[0], (list, tuple)):
+      inputs = tuple(inputs[0])
     if not all(isinstance(t, TensorBase) for t in inputs):
       raise TypeError("All inputs must be instances of TensorBase")
     impls = cp.TensorBaseImpl.broadcast([t._impl for t in inputs])
@@ -666,106 +668,107 @@ class Tensor(TensorBase):
   # """
   # Part 4
   # """
-  # @tensor_op('matmul', 'MatMul')
-  # def matmul(self, other, FunctionClass=None)->"Tensor":
-  #   if not isinstance(other, Tensor):
-  #     raise TypeError(f"Expected Tensor, got {type(other).__name__}")
+  @tensor_op('matmul', 'MatMul')
+  def matmul(self, other, FunctionClass=None)->"Tensor":
+    if not isinstance(other, Tensor):
+      raise TypeError(f"Expected Tensor, got {type(other).__name__}")
     
-  #   return FunctionClass().apply(self, other)
+    return FunctionClass().apply(self, other)
   
-  # def __matmul__(self, other)->"Tensor":    
-  #   return self.matmul(other)
+  def __matmul__(self, other)->"Tensor":    
+    return self.matmul(other)
   
-  # def __rmatmul__(self, other)->"Tensor":
-  #   if not isinstance(other, Tensor):
-  #     raise TypeError(f"Expected Tensor, got {type(other).__name__}")
-  #   return other.matmul(self)
+  def __rmatmul__(self, other)->"Tensor":
+    if not isinstance(other, Tensor):
+      raise TypeError(f"Expected Tensor, got {type(other).__name__}")
+    return other.matmul(self)
   
   # """
   # Part 5
   # """
-  # @tensor_op('sum', 'Sum')
-  # def sum(self, dim=None, keepdims=False, FunctionClass=None)->"Tensor":
-  #   return FunctionClass().apply(self, dim, keepdims)
+  @tensor_op('sum', 'Sum')
+  def sum(self, dim=None, keepdims=False, FunctionClass=None)->"Tensor":
+    return FunctionClass().apply(self, dim, keepdims)
   
-  # @tensor_op('max', 'Max')
-  # def max(self, dim=-1, keepdims=False, FunctionClass=None)->"Tensor":
-  #   return FunctionClass().apply(self, dim, keepdims)
+  @tensor_op('max', 'Max')
+  def max(self, dim=-1, keepdims=False, FunctionClass=None)->"Tensor":
+    return FunctionClass().apply(self, dim, keepdims)
   
-  # @tensor_op('softmax', 'Softmax')
-  # def softmax(self, dim=-1, FunctionClass=None)->"Tensor":
-  #   return FunctionClass().apply(self, dim)
+  @tensor_op('softmax', 'Softmax')
+  def softmax(self, dim=-1, FunctionClass=None)->"Tensor":
+    return FunctionClass().apply(self, dim)
   
   # """
   # Part 6
   # """
   
-  # @tensor_op('permute', 'Permute')
-  # def permute(self, perm: List[int], FunctionClass=None) -> "Tensor":
-  #     return FunctionClass().apply(self, perm)
+  @tensor_op('permute', 'Permute')
+  def permute(self, perm: List[int], FunctionClass=None) -> "Tensor":
+      return FunctionClass().apply(self, perm)
 
-  # @tensor_op('transpose', 'Transpose')
-  # def transpose(self, dim0: int, dim1: int, FunctionClass=None) -> "Tensor":
-  #     return FunctionClass().apply(self, dim0, dim1)
+  @tensor_op('transpose', 'Transpose')
+  def transpose(self, dim0: int, dim1: int, FunctionClass=None) -> "Tensor":
+      return FunctionClass().apply(self, dim0, dim1)
 
-  # @tensor_op('reshape', 'Reshape')
-  # def reshape(self, shape: List[int], FunctionClass=None) -> "Tensor":
-  #     if not isinstance(shape, list):
-  #       if isinstance(shape, int):
-  #         shape = [shape]
-  #       else:
-  #         raise TypeError(f"Expected list or int for shape, got {type(shape).__name__}")
-  #     return FunctionClass().apply(self, shape)
+  @tensor_op('reshape', 'Reshape')
+  def reshape(self, shape: List[int], FunctionClass=None) -> "Tensor":
+      if isinstance(shape, int):
+        shape = [shape]
+      elif isinstance(shape, tuple):
+        shape = list(shape)
+      elif not isinstance(shape, list):
+        raise TypeError(f"Expected list, tuple or int for shape, got {type(shape).__name__}")
+      return FunctionClass().apply(self, shape)
 
-  # @tensor_op('view', 'View')
-  # def view(self, shape: List[int], FunctionClass=None) -> "Tensor":
-  #     return FunctionClass().apply(self, shape)
+  @tensor_op('view', 'View')
+  def view(self, shape: List[int], FunctionClass=None) -> "Tensor":
+      return FunctionClass().apply(self, shape)
 
-  # @tensor_op('narrow', 'Narrow')
-  # def narrow(self, dim: int, start: int, length: int, FunctionClass=None) -> "Tensor":
-  #     return FunctionClass().apply(self, dim, start, length)
+  @tensor_op('narrow', 'Narrow')
+  def narrow(self, dim: int, start: int, length: int, FunctionClass=None) -> "Tensor":
+      return FunctionClass().apply(self, dim, start, length)
 
-  # @tensor_op('chunk', 'Chunk')
-  # def chunk(self, chunks: int, dim: int = 0, FunctionClass=None) -> List["Tensor"]:
-  #     return FunctionClass().apply(self, chunks, dim)
+  @tensor_op('chunk', 'Chunk')
+  def chunk(self, chunks: int, dim: int = 0, FunctionClass=None) -> List["Tensor"]:
+      return FunctionClass().apply(self, chunks, dim)
 
-  # @tensor_op('split', 'Split')
-  # def split(self, split: Union[int, List[int]], dim: int = 0, FunctionClass=None) -> List["Tensor"]:
-  #     return FunctionClass().apply(self, split, dim)
+  @tensor_op('split', 'Split')
+  def split(self, split: Union[int, List[int]], dim: int = 0, FunctionClass=None) -> List["Tensor"]:
+      return FunctionClass().apply(self, split, dim)
 
-  # @tensor_op('stack', 'Stack')
-  # def stack(inputs: List["Tensor"], dim: int = 0, FunctionClass=None) -> "Tensor":
-  #     return FunctionClass().apply(*inputs, dim=dim)
+  @tensor_op('stack', 'Stack')
+  def stack(inputs: List["Tensor"], dim: int = 0, FunctionClass=None) -> "Tensor":
+      return FunctionClass().apply(*inputs, dim=dim)
 
-  # @tensor_op('cat', 'Cat')
-  # def cat(inputs: List["Tensor"], dim: int = 0, FunctionClass=None) -> "Tensor":
-  #     return FunctionClass().apply(*inputs, dim=dim)
+  @tensor_op('cat', 'Cat')
+  def cat(inputs: List["Tensor"], dim: int = 0, FunctionClass=None) -> "Tensor":
+      return FunctionClass().apply(*inputs, dim=dim)
 
-  # @tensor_op('squeeze', 'Squeeze')
-  # def squeeze(self, dim: int = 0, FunctionClass=None) -> "Tensor":
-  #     return FunctionClass().apply(self, dim)
+  @tensor_op('squeeze', 'Squeeze')
+  def squeeze(self, dim: int = 0, FunctionClass=None) -> "Tensor":
+      return FunctionClass().apply(self, dim)
 
-  # @tensor_op('unsqueeze', 'Unsqueeze')
-  # def unsqueeze(self, dim: int = 0, FunctionClass=None) -> "Tensor":
-  #     return FunctionClass().apply(self, dim)
+  @tensor_op('unsqueeze', 'Unsqueeze')
+  def unsqueeze(self, dim: int = 0, FunctionClass=None) -> "Tensor":
+      return FunctionClass().apply(self, dim)
 
-  # @tensor_op('broadcast_to', 'BroadcastTo')
-  # def broadcast_to(self, shape: List[int], FunctionClass=None) -> "Tensor":
-  #     return FunctionClass().apply(self, shape)
+  @tensor_op('broadcast_to', 'BroadcastTo')
+  def broadcast_to(self, shape: List[int], FunctionClass=None) -> "Tensor":
+      return FunctionClass().apply(self, shape)
 
-  # @tensor_op('broadcast', 'Broadcast')
-  # def broadcast(inputs: List["Tensor"], FunctionClass=None) -> "Tensor":
-  #     return FunctionClass().apply(*inputs)
+  @tensor_op('broadcast', 'Broadcast')
+  def broadcast(inputs: List["Tensor"], FunctionClass=None) -> "Tensor":
+      return FunctionClass().apply(*inputs)
   
   
     
-  # @tensor_op('mean', 'Mean')
-  # def mean(self, dim: int, keepdims: bool = False, FunctionClass=None) -> "Tensor":
-  #     return FunctionClass().apply(self, dim, keepdims)
+  @tensor_op('mean', 'Mean')
+  def mean(self, dim: int, keepdims: bool = False, FunctionClass=None) -> "Tensor":
+      return FunctionClass().apply(self, dim, keepdims)
     
-  # @tensor_op('var', 'Var')
-  # def var(self, dim: int, keepdims: bool = False, unbiased: bool = True, FunctionClass=None) -> "Tensor":
-  #     return FunctionClass().apply(self, dim, keepdims, unbiased)
+  @tensor_op('var', 'Var')
+  def var(self, dim: int, keepdims: bool = False, unbiased: bool = True, FunctionClass=None) -> "Tensor":
+      return FunctionClass().apply(self, dim, keepdims, unbiased)
       
   """
   STR
