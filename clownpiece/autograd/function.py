@@ -145,6 +145,93 @@ class Contiguous(Function):
     @staticmethod
     def backward(ctx: Context, grad_output: Tensor):
         return grad_output
+
+
+class Unfold2D(Function):
+    @staticmethod
+    def forward(
+        ctx: Context,
+        input: Tensor,
+        kernel_height: int,
+        kernel_width: int,
+        padding_top: int,
+        padding_left: int,
+        output_height: int,
+        output_width: int,
+    ):
+        ctx.kernel_height = kernel_height
+        ctx.kernel_width = kernel_width
+        ctx.padding_top = padding_top
+        ctx.padding_left = padding_left
+        ctx.input_height = input.shape[2]
+        ctx.input_width = input.shape[3]
+        ctx.output_height = output_height
+        ctx.output_width = output_width
+        return input.unfold2d(
+            kernel_height,
+            kernel_width,
+            padding_top,
+            padding_left,
+            output_height,
+            output_width,
+        )
+
+    @staticmethod
+    def backward(ctx: Context, grad_output: Tensor):
+        if (
+            ctx.input_height != ctx.output_height
+            or ctx.input_width != ctx.output_width
+        ):
+            raise NotImplementedError(
+                "unfold2d backward currently requires same-sized output"
+            )
+        return grad_output.fold2d(
+            ctx.input_height,
+            ctx.input_width,
+            ctx.kernel_height,
+            ctx.kernel_width,
+            ctx.padding_top,
+            ctx.padding_left,
+        )
+
+
+class Fold2D(Function):
+    @staticmethod
+    def forward(
+        ctx: Context,
+        input: Tensor,
+        output_height: int,
+        output_width: int,
+        kernel_height: int,
+        kernel_width: int,
+        padding_top: int,
+        padding_left: int,
+    ):
+        ctx.output_height = output_height
+        ctx.output_width = output_width
+        ctx.kernel_height = kernel_height
+        ctx.kernel_width = kernel_width
+        ctx.padding_top = padding_top
+        ctx.padding_left = padding_left
+        return input.fold2d(
+            output_height,
+            output_width,
+            kernel_height,
+            kernel_width,
+            padding_top,
+            padding_left,
+        )
+
+    @staticmethod
+    def backward(ctx: Context, grad_output: Tensor):
+        return grad_output.unfold2d(
+            ctx.kernel_height,
+            ctx.kernel_width,
+            ctx.padding_top,
+            ctx.padding_left,
+            ctx.output_height,
+            ctx.output_width,
+        )
     
 """
     Subscriptor

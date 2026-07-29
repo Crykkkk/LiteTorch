@@ -1279,4 +1279,131 @@ size_t Tensor::get_offset(const shape_t& coord) const {
 
     return variance_sum / Tensor(denom);
   }
+
+  Tensor Tensor::unfold2d(
+    int kernel_height,
+    int kernel_width,
+    int padding_top,
+    int padding_left,
+    int output_height,
+    int output_width
+  ) const {
+    if (dim() != 4) {
+      throw std::runtime_error("unfold2d expects a 4D NCHW tensor");
+    }
+    if (
+      kernel_height <= 0 || kernel_width <= 0
+      || padding_top < 0 || padding_left < 0
+      || output_height <= 0 || output_width <= 0
+    ) {
+      throw std::runtime_error("unfold2d received invalid dimensions");
+    }
+
+    int batches = shape_[0];
+    int channels = shape_[1];
+    int input_height = shape_[2];
+    int input_width = shape_[3];
+    int locations = output_height * output_width;
+    int patch_size = channels * kernel_height * kernel_width;
+    Tensor output({batches, locations, patch_size}, 0.0f);
+
+    parallel_detail::parallel_for(
+      0,
+      static_cast<size_t>(output.numel()),
+      [&](size_t flat_index) {
+        int patch_index = static_cast<int>(flat_index % patch_size);
+        int location = static_cast<int>((flat_index / patch_size) % locations);
+        int batch = static_cast<int>(flat_index / (patch_size * locations));
+
+        int kernel_x = patch_index % kernel_width;
+        int kernel_y = (patch_index / kernel_width) % kernel_height;
+        int channel = patch_index / (kernel_width * kernel_height);
+        int output_x = location % output_width;
+        int output_y = location / output_width;
+        int input_y = output_y + kernel_y - padding_top;
+        int input_x = output_x + kernel_x - padding_left;
+
+        if (
+          input_y >= 0 && input_y < input_height
+          && input_x >= 0 && input_x < input_width
+        ) {
+          size_t input_index = (
+            ((batch * channels + channel) * input_height + input_y)
+            * input_width + input_x
+          );
+          output.data_at(static_cast<int>(flat_index)) = data_at(input_index);
+        }
+      }
+    );
+    return output;
+  }
+
+  Tensor Tensor::fold2d(
+    int output_height,
+    int output_width,
+    int kernel_height,
+    int kernel_width,
+    int padding_top,
+    int padding_left
+  ) const {
+    if (dim() != 3) {
+      throw std::runtime_error("fold2d expects a 3D column tensor");
+    }
+    if (
+      output_height <= 0 || output_width <= 0
+      || kernel_height <= 0 || kernel_width <= 0
+      || padding_top < 0 || padding_left < 0
+    ) {
+      throw std::runtime_error("fold2d received invalid dimensions");
+    }
+
+    int batches = shape_[0];
+    int locations = shape_[1];
+    int patch_size = shape_[2];
+    int kernel_area = kernel_height * kernel_width;
+    if (locations != output_height * output_width || patch_size % kernel_area != 0) {
+      throw std::runtime_error("fold2d column shape is incompatible with output");
+    }
+
+    int channels = patch_size / kernel_area;
+    Tensor output({batches, channels, output_height, output_width}, 0.0f);
+    parallel_detail::parallel_for(
+      0,
+      static_cast<size_t>(output.numel()),
+      [&](size_t flat_index) {
+        int output_x = static_cast<int>(flat_index % output_width);
+        int output_y = static_cast<int>((flat_index / output_width) % output_height);
+        int channel = static_cast<int>(
+          (flat_index / (output_width * output_height)) % channels
+        );
+        int batch = static_cast<int>(
+          flat_index / (output_width * output_height * channels)
+        );
+
+        dtype sum = 0.0f;
+        for (int kernel_y = 0; kernel_y < kernel_height; ++kernel_y) {
+          int patch_y = output_y + padding_top - kernel_y;
+          if (patch_y < 0 || patch_y >= output_height) {
+            continue;
+          }
+          for (int kernel_x = 0; kernel_x < kernel_width; ++kernel_x) {
+            int patch_x = output_x + padding_left - kernel_x;
+            if (patch_x < 0 || patch_x >= output_width) {
+              continue;
+            }
+            int location = patch_y * output_width + patch_x;
+            int patch_index = (
+              (channel * kernel_height + kernel_y) * kernel_width + kernel_x
+            );
+            int column_index = (
+              (batch * locations + location) * patch_size + patch_index
+            );
+            sum += data_at(column_index);
+          }
+        }
+        output.data_at(static_cast<int>(flat_index)) = sum;
+      }
+    );
+    return output;
+  }
 };

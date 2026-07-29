@@ -229,8 +229,30 @@ class TensorBase:
   @tensor_base_op('contiguous')
   def contiguous(self): pass
 
+  @tensor_base_op('unfold2d')
+  def unfold2d(
+    self,
+    kernel_height,
+    kernel_width,
+    padding_top,
+    padding_left,
+    output_height,
+    output_width,
+  ): pass
+
+  @tensor_base_op('fold2d')
+  def fold2d(
+    self,
+    output_height,
+    output_width,
+    kernel_height,
+    kernel_width,
+    padding_top,
+    padding_left,
+  ): pass
+
   @tensor_base_op('transpose')
-  def transpose(self, dim0=-1, dim1=-2): pass 
+  def transpose(self, dim0=-1, dim1=-2): pass
   
   def copy_(self, other):
     if isinstance(other, TensorBase):
@@ -568,7 +590,49 @@ class Tensor(TensorBase):
   @tensor_op('contiguous', 'Contiguous')
   def contiguous(self, FunctionClass=None)->"Tensor":
     return FunctionClass().apply(self)
-  
+
+  @tensor_op('unfold2d', 'Unfold2D')
+  def unfold2d(
+    self,
+    kernel_height: int,
+    kernel_width: int,
+    padding_top: int,
+    padding_left: int,
+    output_height: int,
+    output_width: int,
+    FunctionClass=None,
+  ) -> "Tensor":
+    return FunctionClass().apply(
+      self,
+      kernel_height,
+      kernel_width,
+      padding_top,
+      padding_left,
+      output_height,
+      output_width,
+    )
+
+  @tensor_op('fold2d', 'Fold2D')
+  def fold2d(
+    self,
+    output_height: int,
+    output_width: int,
+    kernel_height: int,
+    kernel_width: int,
+    padding_top: int,
+    padding_left: int,
+    FunctionClass=None,
+  ) -> "Tensor":
+    return FunctionClass().apply(
+      self,
+      output_height,
+      output_width,
+      kernel_height,
+      kernel_width,
+      padding_top,
+      padding_left,
+    )
+
   @tensor_op('__getitem__', 'Subscriptor')
   def __getitem__(self, index, FunctionClass=None)->"Tensor":
     return FunctionClass().apply(self, index)

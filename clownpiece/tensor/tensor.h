@@ -465,6 +465,30 @@ class Tensor {
   */
   Tensor mean(int dim, bool keepdims=false) const;
   Tensor var(int dim, bool keepdims=false, bool unbiased=true) const;
+
+  /*
+    Week3 optional challenge: image patches.
+
+    unfold2d maps NCHW images to [N, output_height * output_width,
+    C * kernel_height * kernel_width]. fold2d performs the overlap-add
+    operation used by unfold2d's backward.
+  */
+  Tensor unfold2d(
+    int kernel_height,
+    int kernel_width,
+    int padding_top,
+    int padding_left,
+    int output_height,
+    int output_width
+  ) const;
+  Tensor fold2d(
+    int output_height,
+    int output_width,
+    int kernel_height,
+    int kernel_width,
+    int padding_top,
+    int padding_left
+  ) const;
 };
 
 

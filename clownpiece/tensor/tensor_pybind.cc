@@ -422,6 +422,30 @@ PYBIND11_MODULE(tensor_impl, m) {
 
         .def("mean", &at::Tensor::mean, py::arg("dim"), py::arg("keepdims") = false, RELEASE_GIL, "Calculate the mean along a dimension")
         .def("var", &at::Tensor::var, py::arg("dim"), py::arg("keepdims") = false, py::arg("unbiased") = true, RELEASE_GIL, "Calculate the variance along a dimension")
+        .def(
+            "unfold2d",
+            &at::Tensor::unfold2d,
+            py::arg("kernel_height"),
+            py::arg("kernel_width"),
+            py::arg("padding_top"),
+            py::arg("padding_left"),
+            py::arg("output_height"),
+            py::arg("output_width"),
+            RELEASE_GIL,
+            "Extract NCHW image patches into a column tensor"
+        )
+        .def(
+            "fold2d",
+            &at::Tensor::fold2d,
+            py::arg("output_height"),
+            py::arg("output_width"),
+            py::arg("kernel_height"),
+            py::arg("kernel_width"),
+            py::arg("padding_top"),
+            py::arg("padding_left"),
+            RELEASE_GIL,
+            "Overlap-add a column tensor into an NCHW tensor"
+        )
         ;
 
     /*** Part II: utils, clone, make contiguous and copy_ ***/

@@ -5,27 +5,33 @@ from clownpiece.nn.module import Module
 
 class Sigmoid(Module):
   def __init__(self):
-    pass
-  
+    super().__init__()
+
   def forward(self, x: Tensor) -> Tensor:
-    pass
-  
+    return 1 / (1 + (-x).exp())
+
 class ReLU(Module):
   def __init__(self):
-    pass
+    super().__init__()
+
   def forward(self, x: Tensor) -> Tensor:
-    pass
-    
+    return x.clamp(0.0, float("inf"))
+
 class Tanh(Module):
   def __init__(self):
-    pass
+    super().__init__()
 
   def forward(self, x: Tensor) -> Tensor:
-    pass
-      
+    return x.tanh()
+
 class LeakyReLU(Module):
   def __init__(self, negative_slope: float = 0.01):
-    pass
+    super().__init__()
+    self.negative_slope = negative_slope
 
   def forward(self, x: Tensor) -> Tensor:
-    pass
+    positive = x.clamp(0.0, float("inf"))
+    return self.negative_slope * x + (1 - self.negative_slope) * positive
+
+  def extra_repr(self) -> str:
+    return f"negative_slope={self.negative_slope}"
