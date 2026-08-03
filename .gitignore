@@ -204,3 +204,10 @@ tests/week4/fashion-minist/data/
 .clangd
 torch_ref.py
 .agents/
+
+# Local AI instructions
+agents.md
+Sketch.md
+
+# Local Project Report
+*.pdf
