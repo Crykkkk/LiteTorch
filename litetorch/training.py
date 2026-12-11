@@ -167,7 +167,6 @@ class Trainer:
         self.config = config
         self.dataset = dataset
         self.device = device
-        self._loss = lt.nn.CrossEntropyLoss()
         self._rngs = {
             split: np.random.default_rng(seed)
             for split, seed in zip(("train", "val"), np.random.SeedSequence(config.seed).spawn(2))
@@ -203,7 +202,7 @@ class Trainer:
                                    model.block_size, model.vocab_size, device=self.device)
         mixed = self.config.dtype != lt.float32
         with lt.autocast(self.config.dtype if mixed else lt.float16, enabled=mixed):
-            return self._loss(self.model(x), y)
+            return self.model(x, targets=y)
 
     def _synchronize(self):
         if self.device.startswith("cuda:"):
@@ -388,6 +387,9 @@ class Trainer:
                                if tensor is not None)
                 entries.update(f"adam/{moment}/{name}" for name in adam_steps
                                for moment in ("exp_avg", "exp_avg_sq"))
+                # Earlier checkpoints included the deterministic causal mask.
+                if "model/_causal_mask" in archive.namelist():
+                    entries.add("model/_causal_mask")
                 if (adam_steps.keys() - self._parameters.keys() or entries != set(archive.namelist())
                         or len(entries) != len(archive.namelist())):
                     raise ValueError("Invalid checkpoint tensor entries")

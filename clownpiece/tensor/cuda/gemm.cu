@@ -64,6 +64,12 @@ template <int M, int N>
 LaunchGrid launch_grid(const Problem& p) {
   const int rows = blocks(p.m, M);
   const int cols = blocks(p.n, N);
+  // Sweep the short axis first. In a wide vocabulary projection,
+  // adjacent CTAs can reuse one weight tile instead of streaming the
+  // entire table again for each group of token rows.
+  if (cols > rows && cols <= 65535 && p.batches <= 65535) {
+    return {dim3(rows, cols, p.batches), {0, 0, true}};
+  }
   if (rows <= 65535 && p.batches <= 65535) {
     return {dim3(cols, rows, p.batches), {0, 0}};
   }
@@ -90,7 +96,9 @@ void launch_tile(const T* a, const T* b, const T* bias, T* out, const Problem& p
         return (reinterpret_cast<uintptr_t>(base) & 15u) == 0 &&
                (columns ? s.row : s.col) == 1 && (columns ? s.col : s.row) % 8 == 0;
       };
-      bool full = p.m % M == 0 && p.n % N == 0 && p.k % 32 == 0 &&
+      // A truncated M/N panel is safe when the tail falls on the
+      // major dimension. No 16-byte read then crosses a row boundary.
+      bool full = (!AColumns || p.m % M == 0) && (BColumns || p.n % N == 0) && p.k % 32 == 0 &&
                   aligned(a, p.a, AColumns) && aligned(b, p.b, BColumns);
       for (int i = 0; full && i < p.axes; ++i)
         full = p.batch[i].left % 8 == 0 && p.batch[i].right % 8 == 0;
@@ -157,13 +165,10 @@ void launch_native(const T* a, const T* b, const T* bias, T* out, const Problem&
     launch_layouts<T, 32, 64>(a, b, bias, out, p, active);
   } else if (p.n <= 32) {
     launch_layouts<T, 64, 32>(a, b, bias, out, p, active);
-  } else if constexpr (!std::is_same_v<T, float>) {
-    // Amortize A-panel loads across more columns on large projections.
-    // Keep smaller tiles when doubling N would starve the grid of CTAs.
-    if (p.n % 128 == 0 && p.k >= 64 && count / (64 * 128) >= 256)
-      launch_layouts<T, 64, 128>(a, b, bias, out, p, active);
-    else
-      launch_layouts<T, 64, 64>(a, b, bias, out, p, active);
+  } else if (p.n >= 128 && p.k >= 64 && count / (64 * 128) >=
+             (std::is_same_v<T, float> ? 192 : 384)) {
+    // Larger tiles amortize A-panel loads when the grid has enough work.
+    launch_layouts<T, 64, 128>(a, b, bias, out, p, active);
   } else {
     launch_layouts<T, 64, 64>(a, b, bias, out, p, active);
   }

@@ -156,10 +156,18 @@ class TrainingPair:
         tokens, targets = self.candidate_inputs
         amp = lt.autocast(self.precision) if self.precision != "float32" else nullcontext()
         with amp:
-            logits = self.forward(tokens, return_hidden=capture)
-            if capture:
-                logits, states = logits
-            loss = self.candidate_loss(logits, targets)
+            if self.precision != "float32":
+                # Exercise exactly the private loss path used in the timed step.
+                # A separate untimed forward exposes its deterministic inputs.
+                if capture:
+                    with lt.no_grad():
+                        logits, states = self.model(tokens, return_hidden=True)
+                loss = self.forward(tokens, targets=targets)
+            else:
+                logits = self.forward(tokens, return_hidden=capture)
+                if capture:
+                    logits, states = logits
+                loss = self.candidate_loss(logits, targets)
         loss.backward(retain_graph=False)
         self.candidate_optimizer.step()
         if capture:
@@ -335,19 +343,21 @@ def main():
     if args.replay:
         pair.forward = lt.compile(pair.model)
         # Keep capture out of steady-state samples even for zero warmups.
-        # The detailed verification forward returns hidden states, so it has
-        # a different signature from the timed forward. Capture both.
+        # The FP32 verification call also exposes hidden states. AMP verifies
+        # the same loss-only signature used for timing.
         if cuda:
             lt.cuda.synchronize(device)
         start = time.perf_counter_ns()
         with (lt.autocast(args.precision) if args.precision != "float32" else nullcontext()):
-            for capture in (True, False):
-                pair.forward(pair.candidate_inputs[0], return_hidden=capture)
+            signatures = ([dict(targets=pair.candidate_inputs[1])] if args.precision != "float32"
+                          else [dict(return_hidden=True), dict(return_hidden=False)])
+            for kwargs in signatures:
+                pair.forward(pair.candidate_inputs[0], **kwargs)
                 if pair.forward.plan is None:
                     raise RuntimeError("GPT capture fell back to eager execution")
         if cuda:
             lt.cuda.synchronize(device)
-        metadata["capture_two_forwards_ms"] = (time.perf_counter_ns() - start) * 1e-6
+        metadata["capture_ms"] = (time.perf_counter_ns() - start) * 1e-6
         metadata["forward_ops"] = len(pair.forward.plan.nodes)
     with (lt.autograd.profile() if args.trace else nullcontext()) as traces:
         verification = {"first_step": pair.verify_step()}

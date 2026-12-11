@@ -1,8 +1,7 @@
 #pragma once
 
-#include "common.cuh"
+#include "mma.cuh"
 
-#include <mma.h>
 #include <cstdint>
 #include <limits>
 #include <type_traits>
@@ -55,9 +54,11 @@ struct Tile {
 
 struct FlatGrid {
   int rows, cols;
+  bool rows_first = false;
 
   template <int Rows, int Cols>
   __device__ Tile tile() const {
+    if (rows_first) return {int(blockIdx.x) * Rows, int(blockIdx.y) * Cols, int(blockIdx.z)};
     if (cols == 0) {
       return {int(blockIdx.y) * Rows, int(blockIdx.x) * Cols, int(blockIdx.z)};
     }
@@ -277,20 +278,24 @@ __device__ __forceinline__ void async_commit() {
   asm volatile("cp.async.commit_group;" ::: "memory");
 }
 
-__device__ __forceinline__ void async_wait() {
-  asm volatile("cp.async.wait_group 0;" ::: "memory");
+// XOR 16-byte chunks so the eight rows read by ldmatrix hit eight
+// different bank groups. For a 32-wide panel row parity supplies bit 2.
+template <int Pitch>
+__device__ __forceinline__ int panel_slot(int row, int col) {
+  static_assert(Pitch == 32 || Pitch == 64 || Pitch == 128);
+  const int mask = Pitch == 32 ? (row >> 1) & 3 : row & 7;
+  return row * Pitch + (col ^ (mask * 8));
 }
 
 // Preserve each operand's row-major or column-major orientation in shared
 // memory. Aligned 16-byte groups use direct async copies, including full
 // groups in an edge tile. Scalar gathers cover misalignment and all tails.
 template <bool Columns, int Rows, int Cols, bool Full, typename T>
-__device__ __forceinline__ void wmma_panel(T* panel, const T* input, MatrixStrides strides,
+__device__ __forceinline__ void load_panel(T* panel, const T* input, MatrixStrides strides,
                                          int row0, int col0, int rows, int cols) {
   constexpr int major_size = Columns ? Cols : Rows;
   constexpr int minor_size = Columns ? Rows : Cols;
   constexpr int width = 16 / sizeof(T);
-  constexpr int pitch = minor_size + width;
   constexpr int chunks = minor_size / width;
   const int major0 = Columns ? col0 : row0;
   const int minor0 = Columns ? row0 : col0;
@@ -306,8 +311,11 @@ __device__ __forceinline__ void wmma_panel(T* panel, const T* input, MatrixStrid
     const int minor = (i % chunks) * width;
     const int mi = minor0 + minor;
     const bool valid_major = major0 + major < major_limit;
-    const int64_t base = int64_t{major0 + major} * major_stride;
-    T* destination = panel + major * pitch + minor;
+    // In the fast path K is complete. If the outer dimension ends
+    // mid-tile, duplicate a valid input row and discard its output.
+    const int source = Full ? min(major0 + major, major_limit - 1) : major0 + major;
+    const int64_t base = int64_t{source} * major_stride;
+    T* destination = panel + panel_slot<minor_size>(major, minor);
     if (Full || (vectorized && valid_major && minor_limit - mi >= width)) {
       async_copy_16(destination, input + base + mi);
     } else {
@@ -320,136 +328,114 @@ __device__ __forceinline__ void wmma_panel(T* panel, const T* input, MatrixStrid
   }
 }
 
-template <bool Columns, typename T>
-__device__ __forceinline__ const T* wmma_origin(const T* panel, int pitch, int row, int col) {
-  return panel + (Columns ? col * pitch + row : row * pitch + col);
+// One 16x16 operand per warp. Groups of eight lanes supply addresses
+// for its four 8x8 quadrants. MMA wants A ordered by M then K, B by K
+// then N. A column-major view swaps the two quadrant coordinates.
+template <bool Columns, bool Left, int Pitch, typename T>
+__device__ __forceinline__ uint4 load_fragment(const T* panel, int row, int col) {
+  const int lane = threadIdx.x % warp_threads;
+  row += (lane & 8);
+  col += (lane >> 4) * 8;
+  const int major = (Columns ? col : row) + lane % 8;
+  const int minor = Columns ? row : col;
+  const unsigned addr = __cvta_generic_to_shared(panel + panel_slot<Pitch>(major, minor));
+  uint4 f;
+  if constexpr (Columns == Left) {
+    asm("ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%0,%1,%2,%3}, [%4];"
+        : "=r"(f.x), "=r"(f.y), "=r"(f.z), "=r"(f.w) : "r"(addr) : "memory");
+  } else {
+    asm("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];"
+        : "=r"(f.x), "=r"(f.y), "=r"(f.z), "=r"(f.w) : "r"(addr) : "memory");
+  }
+  return f;
 }
-
-template <typename T>
-struct alignas(16) ResultPack {
-  T values[8];
-};
 
 template <typename T, int M, int N, bool AColumns, bool BColumns, bool Full = false>
 __global__ __launch_bounds__(block_threads) void tensor_gemm(const T* a, const T* b, const T* bias, T* out,
                                                             const __grid_constant__ Problem p, FlatGrid grid) {
-  namespace wmma = nvcuda::wmma;
   constexpr int depth = 32;
-  constexpr int fragment = 16;
-  constexpr int warp_rows = M / 2;
-  constexpr int warp_cols = N / 2;
-  constexpr int m_fragments = warp_rows / fragment;
-  constexpr int n_fragments = warp_cols / fragment;
-  constexpr int a_pitch = (AColumns ? M : depth) + 8;
-  constexpr int b_pitch = (BColumns ? depth : N) + 8;
-  constexpr int a_elements = (AColumns ? depth : M) * a_pitch;
-  constexpr int b_elements = (BColumns ? N : depth) * b_pitch;
-  constexpr int input_bytes = 2 * (a_elements + b_elements) * sizeof(T);
-  constexpr int output_bytes = M * N * sizeof(float);
-  __shared__ __align__(32) unsigned char buffer[input_bytes > output_bytes ? input_bytes : output_bytes];
+  constexpr int rows = M / 2, cols = N / 2;  // 2x2 warps
+  constexpr int stages = N == 128 ? 2 : 3;
+  constexpr int panel_size = (M + N) * depth;
+  __shared__ __align__(16) unsigned char buffer[stages * panel_size * sizeof(T)];
   auto* input = reinterpret_cast<T*>(buffer);
-  using ALayout = std::conditional_t<AColumns, wmma::col_major, wmma::row_major>;
-  using BLayout = std::conditional_t<BColumns, wmma::col_major, wmma::row_major>;
-  wmma::fragment<wmma::accumulator, fragment, fragment, fragment, float> acc[m_fragments][n_fragments];
-  #pragma unroll
-  for (int i = 0; i < m_fragments; ++i) {
-    #pragma unroll
-    for (int j = 0; j < n_fragments; ++j) wmma::fill_fragment(acc[i][j], 0.f);
-  }
+  float acc[rows / 16][cols / 8][4]{};
 
   const Tile tile = grid.tile<M, N>();
   const BatchOffsets offsets = p.offsets(tile.batch);
   a += offsets.left;
   b += offsets.right;
   const int warp = threadIdx.x / warp_threads;
-  const int row = (warp / 2) * warp_rows;
-  const int col = (warp % 2) * warp_cols;
+  const int row = (warp / 2) * rows;
+  const int col = (warp % 2) * cols;
 
-  wmma_panel<AColumns, M, depth, Full>(input, a, p.a, tile.row, 0, p.m, p.k);
-  wmma_panel<BColumns, depth, N, Full>(input + a_elements, b, p.b, 0, tile.col, p.k, p.n);
-  async_commit();
-  async_wait();
-  __syncthreads();
-  int stage = 0;
-  for (int k0 = 0; ; k0 += depth) {
-    const bool has_next = p.k - k0 > depth;
-    const int next_stage = 1 - stage;
-    if (has_next) {
-      T* next = input + next_stage * (a_elements + b_elements);
-      wmma_panel<AColumns, M, depth, Full>(next, a, p.a, tile.row, k0 + depth, p.m, p.k);
-      wmma_panel<BColumns, depth, N, Full>(next + a_elements, b, p.b, k0 + depth, tile.col, p.k, p.n);
-      async_commit();
+  // Commit empty groups at the end to drain the same pipeline even
+  // for a single K panel. Each barrier also protects stage reuse.
+  auto prefetch = [&](int stage, int64_t k) {
+    if (k < p.k) {
+      T* dst = input + stage * panel_size;
+      load_panel<AColumns, M, depth, Full>(dst, a, p.a, tile.row, k, p.m, p.k);
+      load_panel<BColumns, depth, N, Full>(dst + M * depth, b, p.b, k, tile.col, p.k, p.n);
     }
-    const T* left = input + stage * (a_elements + b_elements);
-    const T* right = left + a_elements;
-    #pragma unroll
-    for (int k = 0; k < depth; k += fragment) {
-      wmma::fragment<wmma::matrix_a, fragment, fragment, fragment, T, ALayout> lhs[m_fragments];
-      wmma::fragment<wmma::matrix_b, fragment, fragment, fragment, T, BLayout> rhs[n_fragments];
-      #pragma unroll
-      for (int i = 0; i < m_fragments; ++i) {
-        wmma::load_matrix_sync(lhs[i], wmma_origin<AColumns>(left, a_pitch, row + i * fragment, k), a_pitch);
-      }
-      #pragma unroll
-      for (int j = 0; j < n_fragments; ++j) {
-        wmma::load_matrix_sync(rhs[j], wmma_origin<BColumns>(right, b_pitch, k, col + j * fragment), b_pitch);
-      }
-      #pragma unroll
-      for (int i = 0; i < m_fragments; ++i) {
-        #pragma unroll
-        for (int j = 0; j < n_fragments; ++j) wmma::mma_sync(acc[i][j], lhs[i], rhs[j], acc[i][j]);
-      }
-    }
-    if (!has_next) break;
-    async_wait();
-    __syncthreads();
-    stage = next_stage;
-  }
-
-  // Reuse the shared staging allocation for a coalesced, bounds-checked store.
-  __syncthreads();
-  auto* result = reinterpret_cast<float*>(buffer);
+    async_commit();
+  };
   #pragma unroll
-  for (int i = 0; i < m_fragments; ++i) {
+  for (int s = 0; s < stages - 1; ++s) prefetch(s, s * depth);
+  int stage = 0;
+  for (int64_t k0 = 0; k0 < p.k; k0 += depth) {
+    asm volatile("cp.async.wait_group %0;" :: "n"(stages - 2) : "memory");
+    __syncthreads();
+    prefetch(stage == 0 ? stages - 1 : stage - 1, k0 + (stages - 1) * depth);
+    const T* left = input + stage * panel_size;
+    const T* right = left + M * depth;
     #pragma unroll
-    for (int j = 0; j < n_fragments; ++j) {
-      float* origin = result + (row + i * fragment) * N + col + j * fragment;
-      wmma::store_matrix_sync(origin, acc[i][j], N, wmma::mem_row_major);
-    }
-  }
-  __syncthreads();
-  // Each lane converts eight FP32 accumulators. An aligned projection
-  // writes one 128-bit vector per lane, including at the bottom edge.
-  constexpr int elements = 8;
-  if (p.n % elements == 0 && (!bias || (reinterpret_cast<uintptr_t>(bias) & 15u) == 0)) {
-    #pragma unroll
-    for (int j = threadIdx.x; j < M * N / elements; j += block_threads) {
-      const int i = j * elements;
-      const int r = tile.row + i / N;
-      const int c = tile.col + i % N;
-      if (!Full && (r >= p.m || c >= p.n)) continue;
-      ResultPack<T> converted, add;
-      if (bias) add = *reinterpret_cast<const ResultPack<T>*>(bias + c);
-      const auto* src = reinterpret_cast<const float4*>(result + i);
+    for (int k = 0; k < depth; k += 16) {
+      uint4 lhs[rows / 16], rhs[cols / 16];
       #pragma unroll
-      for (int k = 0; k < 2; ++k) {
-        const float4 v = src[k];
-        float values[] = {v.x, v.y, v.z, v.w};
+      for (int i = 0; i < rows / 16; ++i)
+        lhs[i] = load_fragment<AColumns, true, AColumns ? M : depth>(left, row + i * 16, k);
+      #pragma unroll
+      for (int j = 0; j < cols / 16; ++j)
+        rhs[j] = load_fragment<BColumns, false, BColumns ? depth : N>(right, k, col + j * 16);
+      #pragma unroll
+      for (int i = 0; i < rows / 16; ++i) {
         #pragma unroll
-        for (int l = 0; l < 4; ++l) {
-          const int index = 4 * k + l;
-          converted.values[index] = from_float<T>(bias ? values[l] + to_float(add.values[index]) : values[l]);
+        for (int j = 0; j < cols / 16; ++j) {
+          const auto b = rhs[j];
+          mma<T>(acc[i][2 * j], lhs[i], {b.x, b.y});
+          mma<T>(acc[i][2 * j + 1], lhs[i], {b.z, b.w});
         }
       }
-      T* dst = out + (int64_t{tile.batch} * p.m + r) * p.n + c;
-      *reinterpret_cast<ResultPack<T>*>(dst) = converted;
     }
-  } else {
+    stage = stage + 1 == stages ? 0 : stage + 1;
+  }
+
+  // MMA gives each lane two adjacent columns in two rows eight apart.
+  // Apply bias in FP32 and write the pair directly, without shared scratch.
+  const int lane = threadIdx.x % warp_threads;
+  out += int64_t{tile.batch} * p.m * p.n;
+  #pragma unroll
+  for (int j = 0; j < cols / 8; ++j) {
+    const int c = tile.col + col + j * 8 + lane % 4 * 2;
+    if (c >= p.n) continue;
+    const float b0 = bias ? to_float(bias[c]) : 0.f;
+    const float b1 = bias && c + 1 < p.n ? to_float(bias[c + 1]) : 0.f;
     #pragma unroll
-    for (int i = threadIdx.x; i < M * N; i += block_threads) {
-      const int r = tile.row + i / N;
-      const int c = tile.col + i % N;
-      if (r < p.m && c < p.n) out[(int64_t{tile.batch} * p.m + r) * p.n + c] = gemm_value(result[i], bias, c);
+    for (int i = 0; i < rows / 8; ++i) {
+      const int r = tile.row + row + i * 8 + lane / 4;
+      if (r >= p.m) continue;
+      const float* pair = &acc[i / 2][j][(i % 2) * 2];
+      const float x = pair[0] + b0, y = pair[1] + b1;
+      T* dst = out + int64_t{r} * p.n + c;
+      if (p.n % 2 == 0) {
+        if constexpr (std::is_same_v<T, __half>)
+          *reinterpret_cast<__half2*>(dst) = __floats2half2_rn(x, y);
+        else
+          *reinterpret_cast<__nv_bfloat162*>(dst) = __floats2bfloat162_rn(x, y);
+      } else {
+        dst[0] = from_float<T>(x);
+        if (c + 1 < p.n) dst[1] = from_float<T>(y);
+      }
     }
   }
 }

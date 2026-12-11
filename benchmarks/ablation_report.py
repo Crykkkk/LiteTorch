@@ -38,9 +38,11 @@ def summarize(folder):
         if row.get("gemm_traces"):
             totals = []
             for trace in row["gemm_traces"][1:]:
-                assert len(trace) == 219 and sum(r[4] for r in trace) == 48
+                flash = (row.get("execution") or {}).get("flash", False)
+                if len(trace) != (147 if flash else 219) or sum(r[4] for r in trace) != 48:
+                    raise ValueError(f"Unexpected GPT-2 GEMM count for {path}")
                 totals.append([sum(t for m, n, k, b, _, _, t in trace
-                                   if ("head" if 50257 in (m, n, k) else
+                                   if ("head" if max(m, n, k) in (50257, 50304) else
                                        "attention" if b > 1 else "projections") == group)
                                for group in ("projections", "attention", "head")])
             result["gemm_ms"] = np.median(totals, axis=0).tolist()

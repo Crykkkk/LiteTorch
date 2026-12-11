@@ -3,12 +3,16 @@
 from copy import deepcopy
 from dataclasses import dataclass
 import math
+import os
 
 import numpy as np
 
 import litetorch as lt
 from litetorch import nn
 from clownpiece.amp import projection_dtype
+from clownpiece.autograd.flash import flash_attention, use_flash
+from clownpiece.autograd.fused import linear_cross_entropy, residual_layer_norm
+from clownpiece.tensor import _graph_capture
 
 
 _PRESETS = {
@@ -91,6 +95,10 @@ class _CausalAttention(nn.Module):
     def forward(self, hidden, mask, dropout, rng):
         batch, sequence, width = hidden.shape
         qkv = self.qkv(hidden).reshape([batch, sequence, 3, self.n_head, self.head_dim])
+        if mask is None:
+            context = flash_attention(qkv).reshape([batch, sequence, width])
+            return self.proj(context)
+
         query, key, value = (part.squeeze(2).transpose(1, 2) for part in qkv.chunk(3, 2))
         scores = query @ key.transpose(-2, -1)
         if (scores.is_cuda and sequence <= 1024 and not dropout
@@ -115,11 +123,19 @@ class _Block(nn.Module):
         self.gelu = nn.GELU()
         self.proj = _Projection(4 * width, width, rng, device, std=residual_std)
 
-    def forward(self, hidden, mask, dropout, rng):
-        attention = self.attn(self.ln_1(hidden), mask, dropout, rng)
-        hidden = hidden + _dropout(attention, dropout, rng)
-        mlp = self.proj(self.gelu(self.fc(self.ln_2(hidden))))
-        return hidden + _dropout(mlp, dropout, rng)
+    def forward(self, hidden, normalized, mask, dropout, rng, next_norm, fuse):
+        # Carry the normalized input across block boundaries so the second
+        # residual add can share a kernel with the following block's norm.
+        def add_norm(residual, branch, norm):
+            if fuse and norm is not None:
+                return residual_layer_norm(residual, branch, norm.weight, norm.bias, norm.eps)
+            total = residual + _dropout(branch, dropout, rng)
+            return total, norm(total) if norm is not None else None
+
+        attention = self.attn(normalized, mask, dropout, rng)
+        hidden, normalized = add_norm(hidden, attention, self.ln_2)
+        mlp = self.proj(self.gelu(self.fc(normalized)))
+        return add_norm(hidden, mlp, next_norm)
 
 
 class GPT(nn.Module):
@@ -139,16 +155,23 @@ class GPT(nn.Module):
         self.ln_f = nn.LayerNorm(config.n_embd).to(device)
         positions = np.arange(config.block_size, dtype=np.int64)
         self._positions = nn.Buffer(lt.from_numpy(positions, device=device))
-        causal_mask = np.triu(np.full((config.block_size, config.block_size), -np.inf,
-                                      dtype=np.float32), k=1)
-        self._causal_mask = nn.Buffer(lt.from_numpy(causal_mask, device=device))
+        self._mask_cache = None
+
+    def _mask(self, length, device):
+        # Derived data, never checkpointed. FlashAttention needs no mask.
+        mask = self._mask_cache
+        if mask is None or mask.device != device or mask.shape[0] < length:
+            data = np.triu(np.full((length, length), -np.inf, dtype=np.float32), k=1)
+            self._mask_cache = mask = lt.from_numpy(data, device=device)
+        return mask[:length, :length]
 
     def __lt_graph_state__(self):
         # Only deterministic forwards are replayable. Never freeze a sampled
         # dropout mask into a cached program.
         if self.training and self.config.dropout:
             return None
-        return vars(self.config)
+        return (vars(self.config), os.getenv("LT_FLASH"), os.getenv("LT_FUSED_NORM"),
+                os.getenv("LT_VOCAB_LOSS"))
 
     def get_rng_state(self) -> dict:
         """Return a checkpointable copy of the training dropout generator state."""
@@ -157,8 +180,10 @@ class GPT(nn.Module):
     def set_rng_state(self, state: dict) -> None:
         self._dropout_rng.bit_generator.state = deepcopy(state)
 
-    def forward(self, tokens: lt.Tensor, *, return_hidden: bool = False):
-        """Return logits and, optionally, the embedding, block and final norm outputs."""
+    def forward(self, tokens: lt.Tensor, *, return_hidden: bool = False, targets=None):
+        """Return logits (optionally with hidden states), or mean loss given targets."""
+        if targets is not None and return_hidden:
+            raise ValueError("Choose either loss or logits with hidden states")
         if not isinstance(tokens, lt.Tensor) or tokens.dtype not in (lt.int32, lt.int64):
             raise TypeError("tokens must be a LiteTorch int32 or int64 tensor")
         if tokens.dim() != 2 or min(tokens.shape) == 0:
@@ -171,12 +196,22 @@ class GPT(nn.Module):
 
         dropout = self.config.dropout if self.training else 0.0
         rng = self._dropout_rng
-        mask = self._causal_mask[:sequence, :sequence]
+        head_dim = self.config.n_embd // self.config.n_head
+        if tokens.is_cuda and use_flash(projection_dtype(), head_dim, dropout):
+            mask = self._mask_cache = None
+        else:
+            trace = _graph_capture.get()
+            args = (sequence, tokens.device)
+            mask = trace.call("causal_mask", self._mask, args, {}) if trace else self._mask(*args)
         position = self.position_embedding(self._positions[:sequence])
         hidden = _dropout(self.token_embedding(tokens) + position, dropout, rng)
         states = [hidden] if return_hidden else None
-        for block in self.blocks:
-            hidden = block(hidden, mask, dropout, rng)
+        fuse = (hidden.is_cuda and hidden.dtype == lt.float32 and not dropout
+                and self.config.n_embd <= 1024 and os.getenv("LT_FUSED_NORM") != "0")
+        normalized = self.blocks[0].ln_1(hidden)
+        for i, block in enumerate(self.blocks):
+            next_norm = self.blocks[i + 1].ln_1 if i + 1 < len(self.blocks) else None
+            hidden, normalized = block(hidden, normalized, mask, dropout, rng, next_norm, fuse)
             if return_hidden:
                 states.append(hidden)
         hidden = self.ln_f(hidden)
@@ -185,9 +220,14 @@ class GPT(nn.Module):
         # preventing the embedding scatter from reusing the head gradient.
         weight = self.token_embedding.weight
         dtype = projection_dtype() if weight.is_cuda else None
+        if (targets is not None and dtype and weight.dtype == lt.float32
+                and targets.device == weight.device and os.getenv("LT_VOCAB_LOSS") != "0"):
+            return linear_cross_entropy(hidden.to(dtype=dtype), weight, targets)
         if dtype is not None:
             weight = weight.to(dtype=dtype)
         logits = hidden @ weight.transpose(0, 1)
+        if targets is not None:
+            return nn.CrossEntropyLoss()(logits, targets)
         if return_hidden:
             return logits, (*states, hidden)
         return logits

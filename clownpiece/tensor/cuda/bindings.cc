@@ -40,11 +40,74 @@ Tensor* output_if(OptionalTensor& output, bool needed, const Tensor& like) {
     return needed ? &output.emplace(like.get_shape(), like.type(), like.device()) : nullptr;
 }
 
+// Only the loss is public. The projection buffer can therefore become dLogits
+// in place. A second backward on a retained graph rematerializes it on demand.
+struct VocabLoss {
+    Tensor x, table, ids, stats;
+    OptionalTensor weight, scores;
+
+    void project() {
+        int cols = table.size(0);
+        int64_t pitch = (int64_t(cols) + 63) & ~int64_t(63);
+        if (pitch * std::max(x.size(0), x.size(1)) > INT_MAX) pitch = cols;
+        // Fold padding into the AMP cast. Padding never participates in softmax.
+        weight.emplace(at::shape_t{int(pitch), x.size(1)}, x.type(), x.device());
+        weight->narrow(0, 0, cols).copy_(table);
+        if (cols < pitch) weight->narrow(0, cols, int(pitch) - cols).fill_(0);
+        scores = at::matmul(x, weight->transpose(0, 1));
+    }
+
+    std::pair<Tensor, Tensor> backward(const Tensor& grad) {
+        require(grad.device() == x.device() && grad.type() == DType::Float32
+                && grad.numel() == x.size(0), "Invalid vocabulary loss gradient");
+        if (!scores) project();
+        int cols = table.size(0);
+        // Release both large buffers before allocating the FP32 gradient.
+        auto gradients = [&] {
+            auto dz = *scores;
+            scores.reset();
+            auto valid = dz.narrow(1, 0, cols);
+            at::cuda::cross_entropy_backward(valid, ids, stats, grad.contiguous(), valid);
+            if (cols < dz.size(1)) dz.narrow(1, cols, dz.size(1) - cols).fill_(0);
+            auto dx = at::matmul(dz, *weight);
+            weight.reset();
+            auto dw = at::matmul(dz.transpose(0, 1), x).narrow(0, 0, cols);
+            return std::make_pair(dx, dw);
+        };
+        auto [dx, dw] = gradients();
+        return {dx, dw.cast(DType::Float32)};
+    }
+};
+
+std::pair<Tensor, VocabLoss> vocab_loss(const Tensor& x, const Tensor& table, const Tensor& targets) {
+    require(x.device().is_cuda() && x.dim() == 2 && x.numel() > 0
+            && (x.type() == DType::Float16 || x.type() == DType::BFloat16)
+            && table.device() == x.device() && table.type() == DType::Float32
+            && table.dim() == 2 && table.size(0) > 0 && table.size(1) == x.size(1)
+            && targets.device() == x.device() && targets.numel() == x.size(0),
+            "Invalid vocabulary projection inputs");
+    int rows = x.size(0), cols = table.size(0);
+    VocabLoss state{x, table, Tensor({rows}, DType::Int32, x.device()),
+                    Tensor({rows, 2}, DType::Float32, x.device()), {}, {}};
+    at::cuda::prepare_indices(targets, cols, state.ids);
+    state.project();
+    Tensor losses({rows}, DType::Float32, x.device());
+    at::cuda::cross_entropy(state.scores->narrow(1, 0, cols), state.ids, losses, state.stats);
+    return {losses, std::move(state)};
+}
+
 }  // namespace
 
+void bind_flash(py::module_& m);
+void bind_fused(py::module_& m);
+
 void bind_cuda(py::module_& m) {
+    bind_flash(m);
+    bind_fused(m);
     namespace gpu = at::cuda;
     using Release = py::call_guard<py::gil_scoped_release>;
+    py::class_<VocabLoss>(m, "_VocabLoss").def("backward", &VocabLoss::backward);
+    m.def("cuda_vocab_loss", &vocab_loss, Release());
     m.def("cuda_set_matmul_backend", &gpu::set_matmul_backend);
     m.def("cuda_start_gemm_trace", &gpu::start_gemm_trace);
     m.def("cuda_finish_gemm_trace", &gpu::finish_gemm_trace, Release());

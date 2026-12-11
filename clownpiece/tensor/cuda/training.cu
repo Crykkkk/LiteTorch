@@ -328,9 +328,10 @@ void launch_attention(const Tensor& x, const Tensor& mask, float scale, const Te
 // Each CTA owns a row. Keep the maximum separate from log(sum) so a large
 // common shift cannot consume the mantissa of the log normalizer.
 template<class T>
-__global__ void ce_forward(const T* x, const int* ids, float* losses, float2* stats, unsigned cols) {
+__global__ void ce_forward(const T* x, const int* ids, float* losses, float2* stats,
+                           unsigned cols, unsigned pitch) {
     unsigned row = blockIdx.x;
-    x += row * cols;
+    x += row * pitch;
     float maximum = -CUDART_INF_F;
     for (unsigned i = threadIdx.x; i < cols; i += threads)
         maximum = fmaxf(maximum, float(x[i]));
@@ -347,13 +348,13 @@ __global__ void ce_forward(const T* x, const int* ids, float* losses, float2* st
 
 template<class T>
 __global__ void ce_backward(const T* x, const int* ids, const float2* stats, const float* grad,
-                            T* dx, unsigned cols, unsigned pitch) {
+                            T* dx, unsigned cols, unsigned input_pitch, unsigned pitch) {
     unsigned row = blockIdx.x;
     float2 s = stats[row];
     unsigned id = ids[row];
     float g = grad[row];
     for (unsigned i = threadIdx.x; i < cols; i += threads) {
-        float p = expf(float(x[row * cols + i]) - s.x) * s.y;
+        float p = expf(float(x[row * input_pitch + i]) - s.x) * s.y;
         dx[row * pitch + i] = T(g * (p - float(i == id)));
     }
 }
@@ -412,7 +413,7 @@ void cross_entropy(const Tensor& x, const Tensor& ids, Tensor& losses, Tensor& s
     floating_type(x.type(), [&](auto* tag) {
         using T = std::remove_pointer_t<decltype(tag)>;
         ce_forward<<<x.size(0), threads, 0, queue>>>(ptr<T>(x), ptr<int>(ids),
-            ptr<float>(losses), reinterpret_cast<float2*>(ptr<float>(stats)), x.size(1));
+            ptr<float>(losses), reinterpret_cast<float2*>(ptr<float>(stats)), x.size(1), x.get_stride()[0]);
     });
     check_launch("cross entropy");
 }
@@ -424,7 +425,7 @@ void cross_entropy_backward(const Tensor& x, const Tensor& ids, const Tensor& st
         using T = std::remove_pointer_t<decltype(tag)>;
         ce_backward<<<x.size(0), threads, 0, queue>>>(ptr<T>(x), ptr<int>(ids),
             reinterpret_cast<const float2*>(ptr<float>(stats)), ptr<float>(grad), ptr<T>(dx),
-            x.size(1), dx.get_stride()[0]);
+            x.size(1), x.get_stride()[0], dx.get_stride()[0]);
     });
     check_launch("cross entropy backward");
 }

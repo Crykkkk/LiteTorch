@@ -2,6 +2,7 @@
 import argparse
 from contextlib import nullcontext
 import json
+import os
 from pathlib import Path
 from time import perf_counter
 
@@ -48,13 +49,12 @@ def workload(backend, precision, mode, seed):
     else:
         model = GPT(config, seed=seed, device="cuda")
         opt = lt.optim.SGD(model.parameters(), lr=3e-4)
-        objective = lt.nn.CrossEntropyLoss()
         x, y = lt.from_numpy(x, device="cuda"), lt.from_numpy(y, device="cuda")
 
         def step(mark):
             opt.zero_grad()
             with lt.autocast(precision if mixed else "float16", enabled=mixed):
-                loss = objective(model(x), y)
+                loss = model(x, targets=y)
             if mark:
                 mark()
             loss.backward(retain_graph=False)
@@ -150,7 +150,11 @@ def run(args):
                 step(None)
                 sync()
             attention = [op.key for op in prof.key_averages() if "attention" in op.key]
-    report = dict(tf32=torch.backends.cuda.matmul.allow_tf32,
+    execution = None if pytorch else dict(
+        flash=args.precision != "float32" and os.getenv("LT_FLASH") != "0",
+        fused_norm=os.getenv("LT_FUSED_NORM") != "0",
+        vocab_loss=args.precision != "float32" and os.getenv("LT_VOCAB_LOSS") != "0")
+    report = dict(execution=execution, tf32=torch.backends.cuda.matmul.allow_tf32,
                   fp16_reduction=str(torch.backends.cuda.matmul.allow_fp16_reduced_precision_reduction),
                   bf16_reduction=str(torch.backends.cuda.matmul.allow_bf16_reduced_precision_reduction),
                   gemm_traces=gemms, attention=attention if pytorch else None, revision=source_version()[0], torch=str(torch.__version__),
