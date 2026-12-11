@@ -33,6 +33,7 @@ ext_modules = [
             "tensor/cpu.cc",
             "tensor/sme.cc",
             "tensor/tensor.cc",
+            "tensor/indexing.cc",
             "tensor/tensor_pybind.cc"
         ],
         include_dirs=[

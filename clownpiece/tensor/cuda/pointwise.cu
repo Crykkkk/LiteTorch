@@ -421,23 +421,26 @@ __global__ void validate_kernel(unsigned n, const S* src, Predicate valid, Mappi
   }
 }
 
-template <class S, class Predicate>
-bool all_valid(const Tensor& src, Predicate valid, cudaStream_t exec) {
+template <class Launch>
+bool validate_values(const Tensor& src, cudaStream_t exec, Launch launch) {
   Tensor status({1}, DType::Int32, src.device());
   int* failed = ptr<int>(status);
   check(cudaMemsetAsync(failed, 0, sizeof(int), exec), "initialize CUDA validation status");
-  unsigned n = src.numel();
-  if (src.is_contiguous()) {
-    validate_kernel<<<blocks_for(n), kThreads, 0, exec>>>(n, ptr<S>(src), valid, Flat<1>{}, failed);
-  } else {
-    auto layout = make_layout<1>({&src});
-    validate_kernel<<<blocks_for(n), kThreads, 0, exec>>>(n, ptr<S>(src), valid, layout, failed);
-  }
+  if (src.is_contiguous()) launch(Flat<1>{}, failed);
+  else launch(make_layout<1>({&src}), failed);
   check_launch("validate CUDA tensor values");
   int result;
   check(cudaMemcpyAsync(&result, failed, sizeof(int), cudaMemcpyDeviceToHost, exec), "read CUDA validation status");
   check(cudaStreamSynchronize(exec), "wait for CUDA value validation");
   return result == 0;
+}
+
+template <class S, class Predicate>
+bool all_valid(const Tensor& src, Predicate valid, cudaStream_t exec) {
+  return validate_values(src, exec, [&](auto map, int* failed) {
+    validate_kernel<<<blocks_for(src.numel()), kThreads, 0, exec>>>(
+        src.numel(), ptr<S>(src), valid, map, failed);
+  });
 }
 
 template <class D, class S>
@@ -522,6 +525,16 @@ __device__ __forceinline__ int scatter_target(I value, unsigned extent) {
     if (!(x >= 0.f && x < 0x1p31f)) return -1;
     unsigned target = static_cast<unsigned>(x);
     return target < extent && static_cast<float>(target) == x ? static_cast<int>(target) : -1;
+  }
+}
+
+template <class I, class Mapping>
+__global__ void compact_ids(const I* index, int* ids, unsigned n, unsigned extent,
+                            const __grid_constant__ Mapping map, int* failed) {
+  for (unsigned i = thread_index(); i < n; i += grid_stride()) {
+    int id = scatter_target(index[map(i).address[0]], extent);
+    if (id < 0) atomicExch(failed, 1);
+    ids[i] = id;
   }
 }
 
@@ -684,6 +697,18 @@ void fill(const Tensor& dst, float value) {
     } else {
       launch_transform(FillTransform<T>{data, converted}, {&dst}, exec, "CUDA fill", true);
     }
+  });
+}
+
+void prepare_indices(const Tensor& index, int extent, Tensor& ids) {
+  auto exec = stream(index.device());
+  dispatch_type(index.type(), [&](auto tag) {
+    using I = typename decltype(tag)::type;
+    const bool valid = validate_values(index, exec, [&](auto map, int* failed) {
+      compact_ids<<<blocks_for(index.numel()), kThreads, 0, exec>>>(
+          ptr<I>(index), ptr<int>(ids), index.numel(), extent, map, failed);
+    });
+    if (!valid) throw std::out_of_range("Expected an integral index in range");
   });
 }
 

@@ -16,6 +16,10 @@ void fill(const Tensor& dst, float value);
 void scatter(const Tensor& dst, int dim, const Tensor& index, const Tensor& src);
 void scatter_max_indices(const Tensor& dst, int dim, const Tensor& index, const Tensor& src);
 
+void prepare_indices(const Tensor& index, int extent, Tensor& ids);
+void indexed_read(const Tensor& x, const Tensor& ids, int dim, IndexMode mode, Tensor& out);
+void indexed_backward(const Tensor& grad, const Tensor& ids, int dim, IndexMode mode, Tensor& dx);
+
 void gemm(const Tensor& a, const Tensor& b, Tensor& output);
 void gemm_bias(const Tensor& a, const Tensor& b, const Tensor& bias, Tensor& output);
 void cublas_gemm(const Tensor& a, const Tensor& b, Tensor& output);

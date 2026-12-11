@@ -421,6 +421,11 @@ PYBIND11_MODULE(tensor_impl, m) {
 #else
     m.def("cuda_device_count", [] { return 0; });
 #endif
+    py::enum_<at::IndexMode>(m, "IndexMode")
+        .value("Gather", at::IndexMode::Gather)
+        .value("Embedding", at::IndexMode::Embedding);
+    m.def("indexed_read", &at::indexed_read, RELEASE_GIL);
+    m.def("indexed_backward", &at::indexed_backward, RELEASE_GIL);
     m.def("numel", [](at::Tensor& self) {
         return self.numel();
     }, py::arg("self"), "Calculate the number of elements in a tensor given its shape");

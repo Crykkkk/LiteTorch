@@ -248,6 +248,34 @@ class Fold2D(Function):
     Subscriptor
 """
 
+class IndexedRead(Function):
+    @classmethod
+    def dispatch(cls, x, index, dim, mode):
+        if not isinstance(index, Tensor):
+            raise TypeError("index must be a Tensor")
+        # Only the source values participate in autograd. Legacy floating
+        # index tensors may carry requires_grad from their constructor.
+        if x.requires_grad and is_grad_enabled():
+            return cls().apply(x, index._impl, dim, mode)
+        return cls.forward(None, x, index._impl, dim, mode)
+
+    @staticmethod
+    def forward(ctx, x, index, dim, mode):
+        out, ids = cp.indexed_read(x._impl, index, dim, mode)
+        if ctx is not None:
+            ctx.shape = x.shape
+            ctx.ids = ids
+            ctx.dtype = x.dtype
+            ctx.dim = dim
+            ctx.mode = mode
+        return Tensor(out, requires_grad=False)
+
+    @staticmethod
+    def backward(ctx, grad):
+        dx = cp.indexed_backward(grad._impl, ctx.ids, ctx.shape, ctx.dim, ctx.mode)
+        return Tensor(dx, dtype=ctx.dtype, requires_grad=False)
+
+
 class Subscriptor(Function):
     @staticmethod
     def forward(ctx: Context, input: Tensor, index_or_slice: Union[int, slice, List[int], List[slice]]):

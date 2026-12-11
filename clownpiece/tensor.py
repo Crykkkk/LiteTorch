@@ -722,6 +722,11 @@ class Tensor(TensorBase):
       padding_left,
     )
 
+  def gather(self, dim, index):
+    """Select one value per index, preserving the index shape."""
+    from .autograd.function import IndexedRead
+    return IndexedRead.dispatch(self, index, dim, cp.IndexMode.Gather)
+
   @tensor_op('__getitem__', 'Subscriptor')
   def __getitem__(self, index, FunctionClass=None)->"Tensor":
     return FunctionClass().apply(self, index)
@@ -937,6 +942,10 @@ class Tensor(TensorBase):
     grad_fn_name = self.grad_fn.__class__.__name__ if self.grad_fn else None
     return f"({super().__repr__()}, requires_grad={self.requires_grad}, grad_fn={grad_fn_name})"
   
+def gather(input: Tensor, dim: int, index: Tensor) -> Tensor:
+  return input.gather(dim, index)
+
+
 def stack(inputs: List[Tensor], dim: int = 0) -> Tensor:
   return Tensor.stack(inputs, dim)
 

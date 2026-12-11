@@ -60,15 +60,11 @@ class Embedding(Module):
       init.normal_(self.weight)
 
     def forward(self, x: Tensor) -> Tensor:
-      flat_indices = x.reshape([len(x)]).tolist()
-      rows = []
-      for value in flat_indices:
-        index = int(value)
-        if index != value or index < 0 or index >= self.num_embd:
-          raise IndexError(f"embedding index {value} is out of range")
-        rows.append(self.weight[index])
-      output = Tensor.stack(rows, dim=0)
-      return output.reshape(list(x.shape) + [self.embd_dim])
+      from clownpiece.autograd.function import IndexedRead
+      from clownpiece.tensor_impl import IndexMode
+      if x.is_cuda and x.device != self.weight.device:
+        x = x.to(self.weight.device)
+      return IndexedRead.dispatch(self.weight, x, 0, IndexMode.Embedding)
 
     def extra_repr(self) -> str:
       return f"num_embd={self.num_embd}, embd_dim={self.embd_dim}"

@@ -497,5 +497,10 @@ shape_t get_index(size_t index, const shape_t& shape);
 Tensor matmul(const Tensor& lhs, const Tensor& rhs);
 Tensor cublas_matmul(const Tensor& lhs, const Tensor& rhs);
 
+// An embedding reads a complete row per index. Gather reads one element.
+enum class IndexMode { Gather, Embedding };
+std::pair<Tensor, Tensor> indexed_read(const Tensor& x, const Tensor& index, int dim, IndexMode mode);
+Tensor indexed_backward(const Tensor& grad, const Tensor& ids, const shape_t& shape, int dim, IndexMode mode);
+
 };
 #endif

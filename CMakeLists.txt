@@ -12,7 +12,7 @@ set(CT_PARALLEL_BACKEND "seq" CACHE STRING "CPU parallelism: seq, pool, thread, 
 set_property(CACHE CT_PARALLEL_BACKEND PROPERTY STRINGS seq pool thread openmp)
 
 set(core "${CMAKE_CURRENT_SOURCE_DIR}/clownpiece/tensor")
-add_library(litetorch_core STATIC ${core}/meta.cc ${core}/runtime.cc ${core}/tensor.cc ${core}/cpu.cc ${core}/sme.cc)
+add_library(litetorch_core STATIC ${core}/meta.cc ${core}/runtime.cc ${core}/tensor.cc ${core}/indexing.cc ${core}/cpu.cc ${core}/sme.cc)
 target_compile_features(litetorch_core PUBLIC cxx_std_17)
 set_target_properties(litetorch_core PROPERTIES POSITION_INDEPENDENT_CODE ON)
 target_link_libraries(litetorch_core PUBLIC Threads::Threads)
@@ -25,7 +25,7 @@ if(LT_WITH_CUDA)
     find_package(CUDAToolkit 11.8 REQUIRED)
     target_sources(litetorch_core PRIVATE
         ${core}/cuda/runtime.cu ${core}/cuda/pointwise.cu ${core}/cuda/reduce.cu
-        ${core}/cuda/gemm.cu ${core}/cuda/training.cu)
+        ${core}/cuda/gemm.cu ${core}/cuda/training.cu ${core}/cuda/indexing.cu)
     target_compile_definitions(litetorch_core PUBLIC LT_WITH_CUDA)
     set_target_properties(litetorch_core PROPERTIES CUDA_STANDARD 17 CUDA_STANDARD_REQUIRED ON
                           CUDA_ARCHITECTURES "${CMAKE_CUDA_ARCHITECTURES}"

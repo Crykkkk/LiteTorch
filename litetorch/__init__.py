@@ -1,6 +1,6 @@
 """Public LiteTorch API. Course imports share the same Tensor and Module classes."""
 from clownpiece import (
-    Tensor, backward, broadcast, cat, empty, empty_like, no_grad, ones, ones_like,
+    Tensor, backward, broadcast, cat, empty, empty_like, gather, no_grad, ones, ones_like,
     randn, randn_like, stack, zeros, zeros_like,
 )
 from clownpiece import nn, autograd

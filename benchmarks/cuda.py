@@ -147,6 +147,11 @@ def measure(functions, args, *, flops=0, logical_bytes=0, tokens=0):
     return results
 
 
+def index_pair(data, device):
+    return (lt.Tensor(data.tolist(), dtype="int64", device=device),
+            torch.as_tensor(data, dtype=torch.int64, device=device))
+
+
 def operator_cases(profile, rng, device, dtype):
     rows, hidden = profile.batch * profile.sequence, profile.hidden
     x = inputs(rng.standard_normal((rows, hidden)), device, dtype)
@@ -166,6 +171,21 @@ def operator_cases(profile, rng, device, dtype):
         fns = {"litetorch": lambda op=op: op(0), "pytorch": lambda op=op: op(1)}
         scale = np.sqrt(hidden if name == "sum_last" else rows) if name.startswith("sum_") else 1
         yield name, fns, dict(logical_bytes=volume), float(scale), None
+
+    # Time the checked public paths, including compacting device indices.
+    ids = index_pair(rng.integers(rows, size=(profile.batch, profile.sequence)), device)
+    columns = index_pair(rng.integers(hidden, size=(rows, 1)), device)
+    embeddings = (lt.nn.Embedding(rows, hidden).to(device, dtype=dtype),
+                  torch.nn.Embedding.from_pretrained(x[1], freeze=True))
+    with lt.no_grad():
+        embeddings[0].weight.copy_(x[0])
+        embeddings[0].weight.requires_grad_(False)
+    for name, op in (
+        ("embedding", lambda i, layers=embeddings, tokens=ids: layers[i](tokens[i])),
+        ("gather_last", lambda i, idx=columns: x[i].gather(-1, idx[i])),
+    ):
+        yield name, {"litetorch": lambda op=op: op(0), "pytorch": lambda op=op: op(1)}, {}, 1.0, None
+    del embeddings, ids, columns
 
     weights = inputs(rng.standard_normal((4 * hidden, hidden)) / np.sqrt(hidden), device, dtype)
     grad = inputs(rng.standard_normal((rows, 4 * hidden)) / np.sqrt(rows), device, dtype)
@@ -238,6 +258,52 @@ def layout_checks(rng, device, dtype):
     atol, rtol = TOLERANCES[dtype]
     np.testing.assert_allclose(actual.tolist(), reference.tolist(), atol=atol * 4, rtol=rtol)
     results["cpu_view_max_abs"] = float(np.max(np.abs(np.array(actual.tolist()) - reference.tolist())))
+    return results
+
+
+def indexing_checks(rng, device, dtype):
+    results = {}
+    tokens = np.array([[3, 2, 3, 0], [0, 3, 1, 2]], dtype=np.int64)
+    ids = index_pair(tokens, device)
+    host_ids = lt.Tensor(tokens.tolist(), dtype="int64")
+    for width in (37, 128):
+        table, ref = inputs(rng.standard_normal((7, width)), device, dtype, grad=True)
+        layer = lt.nn.Embedding(7, width).to(device, dtype=dtype)
+        with lt.no_grad():
+            layer.weight.copy_(table)
+        actual = layer(ids[0])
+        expected = torch.nn.functional.embedding(ids[1], ref)
+        if width == 37:
+            grad = inputs(rng.standard_normal(actual.shape), device, dtype)
+            actual.backward(grad[0])
+            expected.backward(grad[1])
+        else:
+            actual.sum().backward()
+            expected.sum().backward()
+        results[f"embedding_{width}"] = dict(
+            output=compare(actual, expected, dtype),
+            host_index=compare(layer(host_ids), expected, dtype),
+            weight_grad=compare(layer.weight.grad, ref.grad, dtype))
+
+    # Smaller non-gather axes, a transposed source and noncontiguous IDs.
+    src = inputs(rng.standard_normal((3, 5, 9)), device, dtype, grad=True)
+    indices = index_pair(rng.integers(3, size=(2, 3, 4)), device)
+    values = [x.transpose(1, 2).gather(-2, idx.transpose(1, 2))
+              for x, idx in zip(src, indices)]
+    indices[0][0, 0, 0] = 8
+    grad = inputs(rng.standard_normal(values[0].shape), device, dtype)
+    for y, g in zip(values, grad):
+        y.backward(g)
+    results["gather"] = dict(output=compare(*values, dtype),
+                             dx=compare(src[0].grad, src[1].grad, dtype, scale=2.0))
+
+    logits = inputs(rng.standard_normal((8, 13)), device, dtype, grad=True)
+    losses = (lt.nn.CrossEntropyLoss()(logits[0], ids[0].reshape([8])),
+              torch.nn.functional.cross_entropy(logits[1].float(), ids[1].reshape(8)))
+    for loss in losses:
+        loss.backward()
+    results["cross_entropy"] = dict(loss=compare(*losses, "float32"),
+                                    dx=compare(logits[0].grad, logits[1].grad, dtype))
     return results
 
 
@@ -324,6 +390,7 @@ def run(args, dtype):
                 kernels[name] = preallocated_gemm(*operands, args, rates["flops"])
         print(dtype, name, {k: round(v["event"]["p50_us"], 3) for k, v in timings[name].items()})
     del fns, operands
+    checks["indexing"] = indexing_checks(rng, args.device, dtype)
     checks["backward"] = backward_checks(rng, args.device, dtype)
     checks["mlp_sgd_step"], timings["mlp_sgd_step"] = train_case(profile, rng, args, dtype)
     print(dtype, "mlp_sgd_step", {k: round(v["synchronized_wall"]["p50_us"], 3)
