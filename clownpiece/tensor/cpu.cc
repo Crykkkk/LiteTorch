@@ -1,3 +1,6 @@
+#ifdef LT_WITH_CUDA
+#include "cuda/ops.h"
+#endif
 #include "dispatch.h"
 #include "cpu.h"
 #include <cmath>
@@ -294,7 +297,12 @@ namespace at {
 const Kernels& kernels(Device device) {
   static const Kernels host{cpu::gemm, cpu::sum, cpu::maximum, cpu::softmax};
   if (device == Device::CPU) return host;
+#ifdef LT_WITH_CUDA
+  static const Kernels gpu{cuda::gemm, cuda::sum, cuda::maximum, cuda::softmax};
+  return gpu;
+#else
   throw std::runtime_error("No kernels registered for this device");
+#endif
 }
 
 }  // namespace at

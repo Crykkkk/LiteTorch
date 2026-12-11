@@ -62,17 +62,34 @@ class Module(object):
         module.train(flag)
     return self
 
-  def to(self, device=None, *, dtype=None):
+  def to(self, device=None, *, dtype=None, non_blocking=False):
     """Move parameters, gradients and buffers while preserving optimizer references."""
+    if device in ("float16", "float32", "bfloat16") and dtype is None:
+      device, dtype = None, device
     if dtype in ("int32", "int64") or device in ("int32", "int64"):
       raise TypeError("Module parameters must be floating point")
     from clownpiece import no_grad
+    pending = {}
     with no_grad():
       for tensor in (*self.parameters(), *self.buffers()):
-        tensor._impl = tensor.to(device, dtype=dtype)._impl
-        if tensor.grad is not None:
-          tensor.grad = tensor.grad.to(device, dtype=dtype)
+        if id(tensor) in pending:
+          continue
+        target = None if tensor.dtype in ("int32", "int64") else dtype
+        moved = tensor.to(device, dtype=target, non_blocking=non_blocking)
+        grad = tensor.grad
+        if grad is not None:
+          grad = grad.to(device, dtype=target, non_blocking=non_blocking)
+        pending[id(tensor)] = (tensor, moved._impl, grad)
+      for tensor, impl, grad in pending.values():
+        tensor._impl, tensor.grad = impl, grad
     return self
+
+  def cuda(self, device=0, *, non_blocking=False):
+    device = f"cuda:{device}" if isinstance(device, int) else device
+    return self.to(device, non_blocking=non_blocking)
+
+  def cpu(self):
+    return self.to("cpu")
 
   def eval(self):
     # set module and submodule to inferencing mode

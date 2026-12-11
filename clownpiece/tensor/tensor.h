@@ -234,6 +234,8 @@ class Tensor {
     return num_ ? base + offset_ : base;
   }
   Tensor cast(DType target) const;
+  Tensor to(Device target, bool non_blocking = false) const;
+  void fill_(float value) const;
   Tensor as_float() const;
   explicit Tensor(const shape_t& shape, dtype value);
   explicit Tensor(const shape_t& shape, std::function<dtype()> generator);
@@ -304,9 +306,6 @@ class Tensor {
   */
   Tensor operator-() const;
 
-  template <typename Func>
-  Tensor apply_unary_op(Func f) const;
-
   friend Tensor operator+(const Tensor& lhs, const Tensor& rhs);
   // how is tensor +-*/ scalar handled?
   //  scalar is convert to singletion tensor automatically,
@@ -330,7 +329,7 @@ class Tensor {
   /*
     matrix multiplication
   */
-  friend Tensor matmul(const Tensor& lhs, const Tensor& rhs);
+  friend Tensor matmul_impl(const Tensor& lhs, const Tensor& rhs, bool reference);
   friend Tensor operator^(const Tensor& lhs, const Tensor& rhs);
   
   /*
@@ -496,6 +495,7 @@ shape_t get_index(size_t index, const shape_t& shape);
 */
 
 Tensor matmul(const Tensor& lhs, const Tensor& rhs);
+Tensor cublas_matmul(const Tensor& lhs, const Tensor& rhs);
 
 };
 #endif

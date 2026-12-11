@@ -5,6 +5,7 @@ import threading
 from typing import Dict, List, Optional, Union
 
 from clownpiece.tensor import Tensor, ones_like, zeros_like
+from clownpiece.amp import autocast
 from clownpiece.autograd.no_grad import no_grad
 from clownpiece.utils_ import wrap_tuple
 
@@ -284,4 +285,5 @@ def backward(tensors: Union[Tensor, List[Tensor]], grads: Optional[Union[Tensor,
 
     # execute with GraphTask
     gt = GraphTask(graph_roots)
-    gt.run()
+    with autocast(enabled=False):
+        gt.run()

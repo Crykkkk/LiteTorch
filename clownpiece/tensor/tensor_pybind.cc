@@ -27,6 +27,10 @@
     .def(name, func, ##__VA_ARGS__)
 
 namespace py = pybind11;
+#ifdef LT_WITH_CUDA
+#include "cuda/runtime.h"
+void bind_cuda(py::module_& m);
+#endif
 using shape_t = at::shape_t;
 using Tensor = at::Tensor;
 using stride_t = at::stride_t;
@@ -41,6 +45,10 @@ Tensor tensor_view_wrapper(const Tensor &self, py::args args);
 py::object tensor_to_list(const at::Tensor& tensor);
 
 py::object scalar(const Tensor& t, size_t offset) {
+    if (t.device().is_cuda()) {
+        Tensor view({}, {}, static_cast<int>(offset), t.get_storage());
+        return scalar(view.to(at::Device::CPU), 0);
+    }
     const auto& storage = t.get_storage();
     if (at::is_integer(t.type())) return py::int_(storage.read_int(offset));
     return py::float_(storage.read_float(offset));
@@ -74,7 +82,11 @@ PYBIND11_MODULE(tensor_impl, m) {
         info["threads"] = threads;
         info["backend"] = policy;
         info["compiler"] = __VERSION__;
+#ifdef LT_WITH_CUDA
+        info["cuda"] = true;
+#else
         info["cuda"] = false;
+#endif
 #ifdef NDEBUG
         info["assertions"] = false;
 #else
@@ -88,8 +100,8 @@ PYBIND11_MODULE(tensor_impl, m) {
 #endif
         return info;
     });
-    m.def("memory_stats", [] {
-        const auto s = at::allocator(at::Device::CPU).stats();
+    m.def("memory_stats", [](const std::string& device) {
+        const auto s = at::allocator(at::parse_device(device)).stats();
         py::dict result;
         result["active_bytes"] = s.active_bytes;
         result["peak_bytes"] = s.peak_bytes;
@@ -97,10 +109,29 @@ PYBIND11_MODULE(tensor_impl, m) {
         result["allocations"] = s.allocations;
         result["reuses"] = s.reuses;
         return result;
-    });
-    m.def("reset_peak_memory_stats", [] { at::allocator(at::Device::CPU).reset_peak(); });
-    m.def("empty_cache", [] { at::allocator(at::Device::CPU).clear(); });
+    }, py::arg("device") = "cpu");
+    m.def("reset_peak_memory_stats", [](const std::string& device) {
+        at::allocator(at::parse_device(device)).reset_peak();
+    }, py::arg("device") = "cpu");
+    m.def("empty_cache", [](const std::string& device) {
+        at::allocator(at::parse_device(device)).clear();
+    }, py::arg("device") = "cpu", RELEASE_GIL);
     m.def("check_device", [](const std::string& name) { at::allocator(at::parse_device(name)); });
+    m.def("typed_full", [](const shape_t& dims, float value, const std::string& type, const std::string& device) {
+        Tensor out(dims, at::parse_type(type), at::parse_device(device));
+        out.fill_(value);
+        return out;
+    }, RELEASE_GIL);
+    m.def("typed_randn", [](const shape_t& dims, const std::string& type, const std::string& device) {
+        auto d = at::parse_device(device);
+        auto dtype = at::parse_type(type);
+        if (d == at::Device::CPU) return at::randn(dims).cast(dtype);
+        Tensor out(dims, dtype, d);
+#ifdef LT_WITH_CUDA
+        at::cuda::randn(out);
+#endif
+        return out;
+    });
     m.def("typed_empty", [](const shape_t& dims, const std::string& type, const std::string& device) {
         return Tensor(dims, at::parse_type(type), at::parse_device(device));
     });
@@ -127,21 +158,25 @@ PYBIND11_MODULE(tensor_impl, m) {
         /*** Part Ø: Bindings for graderlib ***/
         .def_property_readonly("shape", &at::Tensor::get_shape)
         .def_property_readonly("device", [](const Tensor& t) {
-            return t.device() == at::Device::CPU ? "cpu" : "cuda";
+            return t.device().name();
         })
         .def_property_readonly("dtype", [](const Tensor& t) { return at::type_name(t.type()); })
         .def_property_readonly("stride", &Tensor::get_stride)
         .def_property_readonly("storage_offset", py::overload_cast<>(&Tensor::get_offset, py::const_))
         .def_property_readonly("nbytes", [](const Tensor& t) { return t.numel()*at::element_size(t.type()); })
-        .def("cast", [](const Tensor& t, const std::string& name) { return t.cast(at::parse_type(name)); })
+        .def("cast", [](const Tensor& t, const std::string& name) { return t.cast(at::parse_type(name)); }, RELEASE_GIL)
+        .def("to", [](const Tensor& t, const std::string& device, bool non_blocking) {
+            return t.to(at::parse_device(device), non_blocking);
+        }, py::arg("device"), py::arg("non_blocking") = false, RELEASE_GIL)
+        .def("fill_", &Tensor::fill_, RELEASE_GIL)
         .def("data_at", [](const Tensor& t, int i) { return scalar(t, t.offset_at(i)); })
         .def("change_data_at", [](Tensor& t, int i, float value) {
-            t.get_storage().write_float(t.offset_at(i), value);
+            Tensor({}, {}, static_cast<int>(t.offset_at(i)), t.get_storage()).fill_(value);
         })
-        .def("tolist", &tensor_to_list)
+        .def("tolist", [](const Tensor& t) { return tensor_to_list(t.to(at::Device::CPU)); })
         .def(py::pickle(
             [](const Tensor& t) {
-                auto flat = t.contiguous();
+                auto flat = t.to(at::Device::CPU).contiguous();
                 size_t width = at::element_size(t.type());
                 const char* bytes = static_cast<const char*>(flat.get_storage().host());
                 return py::make_tuple(t.get_shape(), at::type_name(t.type()),
@@ -219,7 +254,9 @@ PYBIND11_MODULE(tensor_impl, m) {
                 target.copy_(value.cast<const Tensor&>());
             } else if (at::is_integer(target.type())) {
                 if (target.numel() != 1) throw py::value_error("Expected a scalar destination");
-                target.get_storage().write_int(target.get_offset(), value.cast<int64_t>());
+                Tensor host(shape_t{}, target.type());
+                host.get_storage().write_int(0, value.cast<int64_t>());
+                target.copy_(host);
             } else {
                 target = value.cast<float>();
             }
@@ -379,6 +416,11 @@ PYBIND11_MODULE(tensor_impl, m) {
         ;
 
     /*** Part II: utils, clone, make contiguous and copy_ ***/
+#ifdef LT_WITH_CUDA
+    bind_cuda(m);
+#else
+    m.def("cuda_device_count", [] { return 0; });
+#endif
     m.def("numel", [](at::Tensor& self) {
         return self.numel();
     }, py::arg("self"), "Calculate the number of elements in a tensor given its shape");

@@ -7,7 +7,26 @@
 
 namespace at {
 
-enum class Device { CPU, CUDA };
+class Device {
+ public:
+  enum Kind { CPU, CUDA };
+  constexpr Device(Kind kind = CPU) : index_(kind == CPU ? -1 : 0) {}
+  static Device cuda(int index) {
+    if (index < 0) throw std::invalid_argument("Invalid CUDA device index");
+    Device result;
+    result.index_ = index;
+    return result;
+  }
+  int index() const { return index_; }
+  bool is_cuda() const { return index_ >= 0; }
+  std::string name() const { return is_cuda() ? "cuda:" + std::to_string(index_) : "cpu"; }
+  friend bool operator==(Device a, Device b) { return a.index_ == b.index_; }
+  friend bool operator!=(Device a, Device b) { return !(a == b); }
+
+ private:
+  int index_;
+};
+
 enum class DType { Float32, Float16, BFloat16, Int32, Int64 };
 const char* type_name(DType type);
 DType parse_type(const std::string& name);
@@ -43,6 +62,7 @@ class Storage {
   DType type() const { return type_; }
   Device device() const { return device_; }
   bool shares(const Storage& other) const { return memory_ == other.memory_; }
+  void* raw() const { return memory_.get(); }
   void* host() const;
   float* floats() const;
   float& operator[](size_t i) const { return floats()[i]; }

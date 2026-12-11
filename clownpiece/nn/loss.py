@@ -25,6 +25,10 @@ class MSELoss(Module):
     self.reduction = reduction
 
   def forward(self, input: Tensor, target: Tensor) -> Tensor:
+    if (input.is_cuda and self.reduction != "none" and input.shape == target.shape
+        and input.dtype == target.dtype):
+      from clownpiece.autograd.cuda import MSELoss
+      return MSELoss.dispatch(input, target, self.reduction == "mean")
     return _reduce((input - target).pow(2), self.reduction)
 
   def extra_repr(self) -> str:
@@ -48,6 +52,14 @@ class CrossEntropyLoss(Module):
     max_logits, _ = flat_logits.max(-1, keepdims=True)
     shifted = flat_logits - max_logits
     log_probs = shifted - shifted.exp().sum(-1, keepdims=True).log()
+
+    if logits.is_cuda:
+      from clownpiece import ones, zeros_like
+      index = target.reshape([sample_count, 1]).to(logits.device)
+      one_hot = zeros_like(log_probs)
+      values = ones(index.shape, dtype=logits.dtype, device=logits.device)
+      one_hot.scatter_(1, index, values)
+      return _reduce(-(log_probs * one_hot).sum(-1), self.reduction)
 
     flat_target = target.reshape([sample_count]).tolist()
     one_hot_values = []

@@ -4,6 +4,8 @@ from clownpiece import (
     randn, randn_like, stack, zeros, zeros_like,
 )
 from clownpiece import nn, autograd
+from . import cuda
+from clownpiece.amp import autocast
 from clownpiece.utils import optim
 from clownpiece.tensor_impl import build_info, memory_stats, reset_peak_memory_stats, empty_cache
 

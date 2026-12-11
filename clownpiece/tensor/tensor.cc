@@ -1,6 +1,10 @@
 #include "tensor.h"
 #include "cpu.h"
 #include "dispatch.h"
+#include "cuda/ops.h"
+#ifdef LT_WITH_CUDA
+#include "cuda/runtime.h"
+#endif
 #include <algorithm>
 #include <climits>
 #include <cmath>
@@ -64,7 +68,7 @@ namespace at {
     os << "Tensor(\n  shape=" << tensor.shape_ << ", strides=" << tensor.stride_ << "\n  data={\n";
     std::string prefix = "    ";
     os << prefix;
-    print_tensor_data_recursive(os, tensor, 0, 0, prefix + " ");
+    print_tensor_data_recursive(os, tensor.to(Device::CPU), 0, 0, prefix + " ");
     os << "\n  }\n)\n";
     return os;
   }
@@ -253,9 +257,35 @@ size_t Tensor::get_offset(const shape_t& coord) const {
     std::copy(values.begin(), values.end(), data());
   }
 
+  Tensor Tensor::to(Device target, bool non_blocking) const {
+    if (target == device()) return *this;
+    Tensor out(shape_, type(), target);
+#ifdef LT_WITH_CUDA
+    cuda::transfer(out, contiguous(), non_blocking);
+#endif
+    return out;
+  }
+
+  void Tensor::fill_(float value) const {
+#ifdef LT_WITH_CUDA
+    if (device().is_cuda()) return cuda::fill(*this, value);
+#endif
+    if (type() == DType::Float32 && is_contiguous()) {
+      std::fill_n(data(), num_, value);
+    } else {
+      for (size_t i = 0; i < num_; ++i) storage_.write_float(offset_at(i), value);
+    }
+  }
+
   Tensor Tensor::cast(DType target) const {
     if (target == type()) return *this;
     Tensor result(shape_, target, device());
+#ifdef LT_WITH_CUDA
+    if (device().is_cuda()) {
+      cuda::copy(result, *this);
+      return result;
+    }
+#endif
     for (size_t i = 0; i < num_; ++i) {
       auto pos = offset_at(i);
       if (is_integer(type()) && is_integer(target))
@@ -308,7 +338,7 @@ size_t Tensor::get_offset(const shape_t& coord) const {
     if (num_ != 1) {
       throw std::runtime_error("Invalid for non-singleton tensor");
     }
-    storage_.write_float(offset_, value);
+    fill_(value);
     return *this;
   }
 
@@ -327,6 +357,7 @@ size_t Tensor::get_offset(const shape_t& coord) const {
       throw std::runtime_error("Invalid for non-singleton tensor");
     }
 
+    if (device().is_cuda()) return to(Device::CPU).item();
     return storage_.read_float(offset_);
   }
 
@@ -390,9 +421,33 @@ size_t Tensor::get_offset(const shape_t& coord) const {
     return is_contiguous() ? *this : clone();
   }
 
+  static void require_writable(const Tensor& tensor) {
+    for (int i = 0; i < tensor.dim(); ++i)
+      if (tensor.size(i) > 1 && tensor.get_stride()[i] == 0)
+        throw std::invalid_argument("Cannot write to a broadcasted tensor");
+  }
+
   Tensor Tensor::copy_(const Tensor& other) const {
     if (num_ != other.num_) throw std::runtime_error("mismatch numel");
     if (!num_ || this == &other) return *this;
+#ifdef LT_WITH_CUDA
+    if (device().is_cuda()) require_writable(*this);
+    if (device() != other.device()) {
+      if (type() == other.type() && is_contiguous() && other.is_contiguous()) {
+        cuda::transfer(*this, other, false);
+        return *this;
+      }
+      return copy_(other.to(device()));
+    }
+    if (device().is_cuda()) {
+      if (storage_.shares(other.storage_)) {
+        if (offset_ == other.offset_ && shape_ == other.shape_ && stride_ == other.stride_) return *this;
+        return copy_(other.clone());
+      }
+      cuda::copy(*this, other);
+      return *this;
+    }
+#endif
     if (type() != other.type()) return copy_(other.cast(type()));
     const auto bytes = element_size(type());
     auto* dst = static_cast<unsigned char*>(storage_.host());
@@ -413,9 +468,15 @@ size_t Tensor::get_offset(const shape_t& coord) const {
   void Tensor::add_(const Tensor& other, float alpha) const {
     if (device() != other.device() || type() != other.type() || shape_ != other.shape_)
       throw std::invalid_argument("add_ expects identical shape, device and dtype");
-    for (int i = 0; i < dim(); ++i)
-      if (size(i) > 1 && stride_[i] == 0)
-        throw std::invalid_argument("Cannot write to a broadcasted tensor");
+    require_writable(*this);
+#ifdef LT_WITH_CUDA
+    if (device().is_cuda()) {
+      if (is_integer(type())) throw std::invalid_argument("add_ requires floating-point inputs");
+      if (storage_.shares(other.storage_) && (offset_ != other.offset_ || stride_ != other.stride_))
+        return cuda::add_scaled(*this, other.clone(), alpha);
+      return cuda::add_scaled(*this, other, alpha);
+    }
+#endif
     if (type() != DType::Float32 || !is_contiguous() || !other.is_contiguous() ||
         (storage_.shares(other.storage_) && offset_ != other.offset_)) {
       copy_(*this + other * Tensor(alpha));
@@ -451,6 +512,17 @@ size_t Tensor::get_offset(const shape_t& coord) const {
     }
 
 
+    if (device() != index.device() || device() != src.device())
+      throw std::invalid_argument("Scatter requires all tensors on one device");
+#ifdef LT_WITH_CUDA
+    if (device().is_cuda()) {
+      require_writable(*this);
+      auto indices = storage_.shares(index.storage_) ? index.clone() : index;
+      auto values = storage_.shares(src.storage_) ? src.clone() : src;
+      cuda::scatter(*this, dim, indices, values.cast(type()));
+      return *this;
+    }
+#endif
     for (size_t i = 0; i < src.num_; ++i) {
       shape_t coord = get_index(i, src.shape_);
 
@@ -561,26 +633,62 @@ size_t Tensor::get_offset(const shape_t& coord) const {
     operators
   */
   
+  static void require_float(const Tensor& x) {
+    if (is_integer(x.type())) throw std::invalid_argument("Expected floating-point input");
+  }
+
   template <class F>
-  Tensor Tensor::apply_unary_op(F op) const {
-    if (type() != DType::Float32) return as_float().apply_unary_op(op).cast(type());
-    Tensor result(shape_, type(), device());
-    cpu::unary(*this, result, op);
+  Tensor apply_unary_op(const Tensor& x, cuda::Unary kind, F op, float p = 0, float q = 0) {
+    require_float(x);
+    if (!x.device().is_cuda() && x.type() != DType::Float32)
+      return apply_unary_op(x.as_float(), kind, op, p, q).cast(x.type());
+    Tensor result = x.empty_like();
+#ifdef LT_WITH_CUDA
+    if (x.device().is_cuda()) {
+      cuda::unary(x, result, kind, p, q);
+      return result;
+    }
+#endif
+    cpu::unary(x, result, op);
     return result;
   }
 
   template <class F>
-  Tensor apply_unary_op(const Tensor& input, F op) {
-    return input.apply_unary_op(op);
-  }
-
-  template <class F>
-  Tensor apply_binary_op(F op, const Tensor& lhs, const Tensor& rhs) {
+  Tensor apply_binary_op(cuda::Binary kind, F op, const Tensor& lhs, const Tensor& rhs) {
+#ifdef LT_WITH_CUDA
+    if (lhs.device().is_cuda() || rhs.device().is_cuda()) {
+      require_float(lhs);
+      require_float(rhs);
+      if (lhs.device() != rhs.device()) {
+        bool left = lhs.device() == Device::CPU;
+        const Tensor& scalar = left ? lhs : rhs;
+        const Tensor& x = left ? rhs : lhs;
+        if (scalar.device().is_cuda() || scalar.dim() != 0)
+          throw std::invalid_argument("Cross-device operation");
+        Tensor out = x.empty_like();
+        cuda::scalar(x, out, kind, scalar.item(), left);
+        return out;
+      }
+      if (lhs.type() != rhs.type()) {
+        auto type = rhs.dim() == 0 ? lhs.type() : lhs.dim() == 0 ? rhs.type() : DType::Float32;
+        return apply_binary_op(kind, op, lhs.as_float(), rhs.as_float()).cast(type);
+      }
+      if (lhs.get_shape() == rhs.get_shape()) {
+        Tensor out = lhs.empty_like();
+        cuda::binary(lhs, rhs, out, kind);
+        return out;
+      }
+      const auto [a, b] = Tensor::broadcast(lhs, rhs);
+      Tensor out = a.empty_like();
+      cuda::binary(a, b, out, kind);
+      return out;
+    }
+#endif
     if (lhs.device() != rhs.device()) throw std::invalid_argument("Cross-device operation");
     if (lhs.type() != DType::Float32 || rhs.type() != DType::Float32) {
       const auto out_type = lhs.type() == rhs.type() || rhs.dim() == 0 ? lhs.type() :
                             lhs.dim() == 0 ? rhs.type() : DType::Float32;
-      return apply_binary_op(op, lhs.as_float(), rhs.as_float()).cast(out_type);
+      return apply_binary_op(kind, op, lhs.as_float(), rhs.as_float()).cast(out_type);
     }
     if (lhs.get_shape() == rhs.get_shape()) {
       Tensor out(lhs.get_shape(), lhs.type(), lhs.device());
@@ -602,61 +710,62 @@ size_t Tensor::get_offset(const shape_t& coord) const {
   }
 
   Tensor Tensor::operator-() const {
-    return apply_unary_op([](dtype d) {return -d;});
+    return apply_unary_op(*this, cuda::Unary::Neg, [](dtype d) {return -d;});
   }
 
   Tensor operator+(const Tensor& lhs, const Tensor& rhs) {
-    return apply_binary_op([](dtype a, dtype b) { return a + b; }, lhs, rhs);
+    return apply_binary_op(cuda::Binary::Add, [](dtype a, dtype b) { return a + b; }, lhs, rhs);
   }
   
   Tensor operator-(const Tensor& lhs, const Tensor& rhs) {
-    return apply_binary_op([](dtype a, dtype b) { return a - b; }, lhs, rhs);
+    return apply_binary_op(cuda::Binary::Sub, [](dtype a, dtype b) { return a - b; }, lhs, rhs);
   }
 
   Tensor operator*(const Tensor& lhs, const Tensor& rhs) {
-    return apply_binary_op([](dtype a, dtype b) { return a * b; }, lhs, rhs);
+    return apply_binary_op(cuda::Binary::Mul, [](dtype a, dtype b) { return a * b; }, lhs, rhs);
   }
 
   Tensor operator/(const Tensor& lhs, const Tensor& rhs) {
-    return apply_binary_op([](dtype a, dtype b) { return a / b; }, lhs, rhs);
+    return apply_binary_op(cuda::Binary::Div, [](dtype a, dtype b) { return a / b; }, lhs, rhs);
   }
   
   Tensor operator==(const Tensor& lhs, const Tensor& rhs) {
-    return apply_binary_op([](dtype a, dtype b) { return a == b ? 1.0f : 0.0f; }, lhs, rhs);
+    return apply_binary_op(cuda::Binary::Eq, [](dtype a, dtype b) { return a == b ? 1.0f : 0.0f; }, lhs, rhs);
   }
 
   Tensor operator!=(const Tensor& lhs, const Tensor& rhs) {
-    return apply_binary_op([](dtype a, dtype b) { return a != b ? 1.0f : 0.0f; }, lhs, rhs);
+    return apply_binary_op(cuda::Binary::Ne, [](dtype a, dtype b) { return a != b ? 1.0f : 0.0f; }, lhs, rhs);
   }
 
   Tensor operator<(const Tensor& lhs, const Tensor& rhs) {
-    return apply_binary_op([](dtype a, dtype b) { return a < b ? 1.0f : 0.0f; }, lhs, rhs);
+    return apply_binary_op(cuda::Binary::Lt, [](dtype a, dtype b) { return a < b ? 1.0f : 0.0f; }, lhs, rhs);
   }
 
   Tensor operator<=(const Tensor& lhs, const Tensor& rhs) {
-    return apply_binary_op([](dtype a, dtype b) { return a <= b ? 1.0f : 0.0f; }, lhs, rhs);
+    return apply_binary_op(cuda::Binary::Le, [](dtype a, dtype b) { return a <= b ? 1.0f : 0.0f; }, lhs, rhs);
   }
 
   Tensor operator>=(const Tensor& lhs, const Tensor& rhs) {
-    return apply_binary_op([](dtype a, dtype b) { return a >= b ? 1.0f : 0.0f; }, lhs, rhs);
+    return apply_binary_op(cuda::Binary::Ge, [](dtype a, dtype b) { return a >= b ? 1.0f : 0.0f; }, lhs, rhs);
   }
 
   Tensor operator>(const Tensor& lhs, const Tensor& rhs) {
-    return apply_binary_op([](dtype a, dtype b) { return a > b ? 1.0f : 0.0f; }, lhs, rhs);
+    return apply_binary_op(cuda::Binary::Gt, [](dtype a, dtype b) { return a > b ? 1.0f : 0.0f; }, lhs, rhs);
   }
 
   /*
     matrix multiplication
   */
-  Tensor matmul(const Tensor& lhs, const Tensor& rhs) {
+  Tensor matmul_impl(const Tensor& lhs, const Tensor& rhs, bool reference) {
     if (lhs.type() != rhs.type() || lhs.device() != rhs.device())
       throw std::invalid_argument("Matmul expects matching device and dtype");
-    if (lhs.type() != DType::Float32) return matmul(lhs.as_float(), rhs.as_float()).cast(lhs.type());
+    require_float(lhs);
+    if (lhs.device() == Device::CPU && lhs.type() != DType::Float32) return matmul(lhs.as_float(), rhs.as_float()).cast(lhs.type());
     if (lhs.dim() == 0 || rhs.dim() == 0) {
       throw std::runtime_error("matmul expects at least 1-D tensors");
     }
 
-    if (lhs.dim() == 1 && rhs.dim() == 1) {
+    if (lhs.device() == Device::CPU && lhs.dim() == 1 && rhs.dim() == 1) {
       if (lhs.shape_[0] != rhs.shape_[0]) {
         throw std::runtime_error("matmul shape mismatch");
       }
@@ -666,6 +775,17 @@ size_t Tensor::get_offset(const shape_t& coord) const {
         acc += lhs.data_at(i) * rhs.data_at(i);
       }
       return Tensor(acc);
+    }
+
+    auto gemm = kernels(lhs.device()).gemm;
+#ifdef LT_WITH_CUDA
+    if (reference) gemm = cuda::cublas_gemm;
+#endif
+    if (lhs.dim() == 2 && rhs.dim() == 2) {
+      if (lhs.size(1) != rhs.size(0)) throw std::runtime_error("matmul shape mismatch");
+      Tensor out({lhs.size(0), rhs.size(1)}, lhs.type(), lhs.device());
+      gemm(lhs, rhs, out);
+      return out;
     }
 
     Tensor lhs_mat = lhs;
@@ -707,7 +827,7 @@ size_t Tensor::get_offset(const shape_t& coord) const {
     out_shape.push_back(n);
     out_shape.push_back(k);
     Tensor out(out_shape, lhs.type(), lhs.device());
-    kernels(lhs.device()).gemm(lhs_bc, rhs_bc, out);
+    gemm(lhs_bc, rhs_bc, out);
 
     if (lhs.dim() == 1) {
       out = out.squeeze(static_cast<int>(batch_shape.size()));
@@ -719,6 +839,15 @@ size_t Tensor::get_offset(const shape_t& coord) const {
     return out;
   }
 
+  Tensor matmul(const Tensor& lhs, const Tensor& rhs) {
+    return matmul_impl(lhs, rhs, false);
+  }
+
+  Tensor cublas_matmul(const Tensor& lhs, const Tensor& rhs) {
+    if (!lhs.device().is_cuda()) throw std::invalid_argument("cuBLAS requires CUDA tensors");
+    return matmul_impl(lhs, rhs, true);
+  }
+
   Tensor operator^(const Tensor& lhs, const Tensor& rhs) {
     return matmul(lhs, rhs);
   }
@@ -727,69 +856,69 @@ size_t Tensor::get_offset(const shape_t& coord) const {
     other mathematical operations
   */
   Tensor Tensor::sign() const {
-    return apply_unary_op([](dtype d) {if (d == 0) return 0; return (d > 0)? 1 : -1;});
+    return apply_unary_op(*this, cuda::Unary::Sign, [](dtype d) {if (d == 0) return 0; return (d > 0)? 1 : -1;});
   }
 
   Tensor Tensor::abs() const {
-    return apply_unary_op([](dtype d) {return std::max(d, -d);});
+    return apply_unary_op(*this, cuda::Unary::Abs, [](dtype d) {return std::max(d, -d);});
   }
   Tensor abs(const Tensor& tensor) {
-    return apply_unary_op(tensor, [](dtype d) {return std::max(d, -d);});
+    return tensor.abs();
   }
 
   Tensor Tensor::sin() const {
-    return apply_unary_op([](dtype d) {return std::sin(d);});
+    return apply_unary_op(*this, cuda::Unary::Sin, [](dtype d) {return std::sin(d);});
   }
   Tensor sin(const Tensor& tensor) {
-    return apply_unary_op(tensor, [](dtype d) {return std::sin(d);});
+    return tensor.sin();
   }
 
   Tensor Tensor::cos() const {
-    return apply_unary_op([](dtype d) {return std::cos(d);});
+    return apply_unary_op(*this, cuda::Unary::Cos, [](dtype d) {return std::cos(d);});
   }
   Tensor cos(const Tensor& tensor) {
-    return apply_unary_op(tensor, [](dtype d) {return std::cos(d);});
+    return tensor.cos();
   }
   Tensor Tensor::tanh() const {
-    if (is_contiguous() && type() == DType::Float32) {
+    if (device() == Device::CPU && is_contiguous() && type() == DType::Float32) {
       Tensor out(shape_, type(), device());
       cpu::tanh_contiguous(*this, out);
       return out;
     }
-    return apply_unary_op([](dtype d) {return std::tanh(d);});
+    return apply_unary_op(*this, cuda::Unary::Tanh, [](dtype d) {return std::tanh(d);});
   }
   Tensor tanh(const Tensor& tensor) {
     return tensor.tanh();
   }
 
   Tensor Tensor::clamp(dtype min, dtype max) const {
-    return apply_unary_op([min, max](dtype d) {return std::min(max, std::max(min, d));});
+    return apply_unary_op(*this, cuda::Unary::Clamp, [min, max](dtype d) {return std::min(max, std::max(min, d));}, min, max);
   }
 
   Tensor clamp(const Tensor& tensor, dtype min, dtype max) {
-    return apply_unary_op(tensor, [min, max](dtype d) {return std::min(max, std::max(min, d));});
+    return tensor.clamp(min, max);
   }
 
   Tensor Tensor::log() const {
-    return apply_unary_op([](dtype d) {return std::log(d);});
+    return apply_unary_op(*this, cuda::Unary::Log, [](dtype d) {return std::log(d);});
   }
 
   Tensor log(const Tensor& tensor) {
-    return apply_unary_op(tensor, [](dtype d) {return std::log(d);});
+    return tensor.log();
   }
 
   Tensor Tensor::exp() const {
-    return apply_unary_op([](dtype d) {return std::exp(d);});
+    return apply_unary_op(*this, cuda::Unary::Exp, [](dtype d) {return std::exp(d);});
   }
 
   Tensor exp(const Tensor& tensor) {
-    return apply_unary_op(tensor, [](dtype d) {return std::exp(d);});
+    return tensor.exp();
   }
 
   Tensor Tensor::pow(dtype exponent) const {
-    if (exponent == 2.f) return apply_unary_op([](float x) { return x*x; });
+    if (exponent == 2.f) return apply_unary_op(*this, cuda::Unary::Pow, [](float x) { return x*x; }, exponent);
     if (exponent == 1.f) return clone();
-    return apply_unary_op([exponent](dtype d) {return std::pow(d, exponent);});
+    return apply_unary_op(*this, cuda::Unary::Pow, [exponent](dtype d) {return std::pow(d, exponent);}, exponent);
   }
 
   Tensor pow(const Tensor& tensor, dtype exponent) {
@@ -797,17 +926,18 @@ size_t Tensor::get_offset(const shape_t& coord) const {
   }
 
   Tensor Tensor::sqrt() const {
-    return apply_unary_op([](dtype d) {return std::sqrt(d);});
+    return apply_unary_op(*this, cuda::Unary::Sqrt, [](dtype d) {return std::sqrt(d);});
   }
 
   Tensor sqrt(const Tensor& tensor) {
-    return apply_unary_op(tensor, [](dtype d) {return std::sqrt(d);});
+    return tensor.sqrt();
   }
 
   Tensor Tensor::sum(int dim, bool keepdims) const {
     dim = wrap_dim(dim, this->dim());
 
-    if (type() != DType::Float32) return as_float().sum(dim, keepdims).cast(type());
+    require_float(*this);
+    if (device() == Device::CPU && type() != DType::Float32) return as_float().sum(dim, keepdims).cast(type());
     Tensor out(reduction_shape(shape_, dim, keepdims), type(), device());
     kernels(device()).sum(*this, dim, out);
     return out;
@@ -823,12 +953,14 @@ size_t Tensor::get_offset(const shape_t& coord) const {
       throw std::runtime_error("max expects non-empty reduction dim");
     }
 
-    if (type() != DType::Float32) {
+    require_float(*this);
+    if (device() == Device::CPU && type() != DType::Float32) {
       auto [values, indices] = as_float().max(dim, keepdims);
       return {values.cast(type()), indices};
     }
     shape_t out_shape = reduction_shape(shape_, dim, keepdims);
-    Tensor values(out_shape), indices(out_shape);
+    Tensor values(out_shape, type(), device());
+    Tensor indices(out_shape, device().is_cuda() ? DType::Int64 : DType::Float32, device());
     kernels(device()).maximum(*this, dim, values, indices);
     return {values, indices};
   }
@@ -839,7 +971,8 @@ size_t Tensor::get_offset(const shape_t& coord) const {
 
   Tensor Tensor::softmax(int dim) const {
     dim = wrap_dim(dim, this->dim());
-    if (type() != DType::Float32) return as_float().softmax(dim).cast(type());
+    require_float(*this);
+    if (device() == Device::CPU && type() != DType::Float32) return as_float().softmax(dim).cast(type());
     Tensor output(shape_, type(), device());
     kernels(device()).softmax(*this, dim, output);
     return output;
@@ -853,12 +986,23 @@ size_t Tensor::get_offset(const shape_t& coord) const {
   */
 
   Tensor Tensor::ones_like() const {
-    return ones(shape_).cast(type());
+    Tensor out = empty_like();
+    out.fill_(1.f);
+    return out;
   }
   Tensor Tensor::zeros_like() const {
-    return zeros(shape_).cast(type());
+    Tensor out = empty_like();
+    out.fill_(0.f);
+    return out;
   }
   Tensor Tensor::randn_like() const {
+#ifdef LT_WITH_CUDA
+    if (device().is_cuda()) {
+      Tensor out = empty_like();
+      cuda::randn(out);
+      return out;
+    }
+#endif
     return randn(shape_).cast(type());
   }
   Tensor Tensor::empty_like() const {
@@ -1265,11 +1409,19 @@ size_t Tensor::get_offset(const shape_t& coord) const {
     Week3 adds-on
   */
   Tensor Tensor::mean(int dim, bool keepdims) const {
-    if (type() != DType::Float32) return as_float().mean(dim, keepdims).cast(type());
+    require_float(*this);
+    if (device() == Device::CPU && type() != DType::Float32) return as_float().mean(dim, keepdims).cast(type());
     dim = wrap_dim(dim, this->dim());
     if (shape_[dim] == 0) {
       throw std::runtime_error("mean expects non-empty reduction dim");
     }
+#ifdef LT_WITH_CUDA
+    if (device().is_cuda()) {
+      Tensor out(reduction_shape(shape_, dim, keepdims), type(), device());
+      cuda::mean(*this, dim, out);
+      return out;
+    }
+#endif
     return sum(dim, keepdims) / Tensor(static_cast<dtype>(shape_[dim]));
   }
 
@@ -1279,7 +1431,15 @@ size_t Tensor::get_offset(const shape_t& coord) const {
       throw std::runtime_error("var expects non-empty reduction dim");
     }
 
-    if (type() != DType::Float32) return as_float().var(dim, keepdims, unbiased).cast(type());
+    require_float(*this);
+    if (device() == Device::CPU && type() != DType::Float32) return as_float().var(dim, keepdims, unbiased).cast(type());
+#ifdef LT_WITH_CUDA
+    if (device().is_cuda()) {
+      Tensor out(reduction_shape(shape_, dim, keepdims), type(), device());
+      cuda::variance(*this, dim, unbiased, out);
+      return out;
+    }
+#endif
     Tensor mean_values = mean(dim, true);
     Tensor diff = *this - mean_values;
     Tensor variance_sum = (diff * diff).sum(dim, keepdims);
@@ -1318,8 +1478,20 @@ size_t Tensor::get_offset(const shape_t& coord) const {
     int channels = shape_[1];
     int input_height = shape_[2];
     int input_width = shape_[3];
-    int locations = output_height * output_width;
-    int patch_size = channels * kernel_height * kernel_width;
+    int locations = compute_numel({output_height, output_width});
+    int patch_size = compute_numel({kernel_height, kernel_width, channels});
+    require_float(*this);
+    if (device() == Device::CPU && type() != DType::Float32)
+      return as_float().unfold2d(kernel_height, kernel_width, padding_top, padding_left,
+                                 output_height, output_width).cast(type());
+#ifdef LT_WITH_CUDA
+    if (device().is_cuda()) {
+      Tensor output({batches, locations, patch_size}, type(), device());
+      cuda::patches(contiguous(), output, kernel_height, kernel_width, padding_top, padding_left,
+                    output_height, output_width, false);
+      return output;
+    }
+#endif
     Tensor output({batches, locations, patch_size}, 0.0f);
 
     parallel_detail::parallel_for(
@@ -1375,12 +1547,24 @@ size_t Tensor::get_offset(const shape_t& coord) const {
     int batches = shape_[0];
     int locations = shape_[1];
     int patch_size = shape_[2];
-    int kernel_area = kernel_height * kernel_width;
-    if (locations != output_height * output_width || patch_size % kernel_area != 0) {
+    int kernel_area = compute_numel({kernel_height, kernel_width});
+    if (locations != compute_numel({output_height, output_width}) || patch_size % kernel_area != 0) {
       throw std::runtime_error("fold2d column shape is incompatible with output");
     }
 
     int channels = patch_size / kernel_area;
+    require_float(*this);
+    if (device() == Device::CPU && type() != DType::Float32)
+      return as_float().fold2d(output_height, output_width, kernel_height, kernel_width,
+                               padding_top, padding_left).cast(type());
+#ifdef LT_WITH_CUDA
+    if (device().is_cuda()) {
+      Tensor output({batches, channels, output_height, output_width}, type(), device());
+      cuda::patches(contiguous(), output, kernel_height, kernel_width, padding_top, padding_left,
+                    output_height, output_width, true);
+      return output;
+    }
+#endif
     Tensor output({batches, channels, output_height, output_width}, 0.0f);
     parallel_detail::parallel_for(
       0,

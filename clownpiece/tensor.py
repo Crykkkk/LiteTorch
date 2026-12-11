@@ -1,4 +1,5 @@
 from . import tensor_impl as cp
+from .amp import projection_dtype
 # from cp import TensorBaseImpl
 
 from typing import TYPE_CHECKING, List, Optional, Union
@@ -117,7 +118,8 @@ class TensorBase:
       
   @classmethod
   def randn(cls, shape, **kwargs):
-    impl = cp.TensorBaseImpl.randn(shape)
+    impl = cp.typed_randn(shape, kwargs.pop("dtype", None) or "float32",
+                          kwargs.pop("device", None) or "cpu")
     return cls(impl, **kwargs)
 
   @classmethod
@@ -128,7 +130,8 @@ class TensorBase:
 
   @classmethod
   def ones(cls, shape, **kwargs):
-    impl = cp.TensorBaseImpl.ones(shape)
+    impl = cp.typed_full(shape, 1.0, kwargs.pop("dtype", None) or "float32",
+                          kwargs.pop("device", None) or "cpu")
     return cls(impl, **kwargs)
   
   @classmethod
@@ -139,7 +142,8 @@ class TensorBase:
   
   @classmethod
   def zeros(cls, shape, **kwargs):
-    impl = cp.TensorBaseImpl.zeros(shape)
+    impl = cp.typed_full(shape, 0.0, kwargs.pop("dtype", None) or "float32",
+                          kwargs.pop("device", None) or "cpu")
     return cls(impl, **kwargs)
   
   @classmethod
@@ -150,7 +154,7 @@ class TensorBase:
   
   @classmethod
   def empty(cls, shape, **kwargs):
-    impl = cp.typed_empty(shape, kwargs.pop("dtype", None) or "float32", kwargs.pop("device", "cpu"))
+    impl = cp.typed_empty(shape, kwargs.pop("dtype", None) or "float32", kwargs.pop("device", None) or "cpu")
     return cls(impl, **kwargs)
   
   @classmethod
@@ -371,6 +375,12 @@ class TensorBase:
       dim = [d + self.dim() if d < 0 else d for d in dim]
       if len(set(dim)) != len(dim) or any(d < 0 or d >= self.dim() for d in dim):
         raise ValueError("Invalid reduction dimensions")
+      if len(dim) == self.dim() and self._impl.device != "cpu" and self.is_contiguous():
+        flat = self._impl.view([len(self)])
+        result = flat.sum(0, False)
+        if keepdims:
+          result = result.view([1] * self.dim())
+        return self.__class__(result)
       dim.sort(reverse=True)
       for d in dim:
         result = result.sum(d, keepdims=keepdims)
@@ -559,14 +569,14 @@ class Tensor(TensorBase):
   # this tensor is the i-th output of grad_fn's forward. In the backward graph, it becomes input_nr of the edge.  
   output_nr: int
 
-  def __init__(self, data, requires_grad=None, *, device="cpu", dtype=None):
-    if device != "cpu":
-      cp.check_device(device)
+  def __init__(self, data, requires_grad=None, *, device=None, dtype=None):
     if dtype in ("int32", "int64") and isinstance(data, (int, list)):
       data = cp.index_tensor(data, dtype)
     super().__init__(data)
     if dtype is not None and dtype != self._impl.dtype:
       self._impl = self._impl.cast(dtype)
+    if device is not None and device != self._impl.device:
+      self._impl = self._impl.to(device)
     self.grad_fn = None
     self.grad = None
     self.output_nr = 0
@@ -604,23 +614,38 @@ class Tensor(TensorBase):
   def storage_offset(self):
     return self._impl.storage_offset
 
-  def to(self, device=None, *, dtype=None):
+  @property
+  def is_cuda(self):
+    return self.device.startswith("cuda:")
+
+  def to(self, device=None, *, dtype=None, non_blocking=False):
     if device in ("float32", "float16", "bfloat16", "int32", "int64") and dtype is None:
       dtype, device = device, None
-    if device is not None:
-      cp.check_device(device)
-    if dtype is None or dtype == self.dtype:
+    device = self.device if device is None else device
+    if device == "cuda":
+      device = "cuda:0"
+    dtype = self.dtype if dtype is None else dtype
+    if device == self.device and dtype == self.dtype:
       return self
     if self.requires_grad and is_grad_enabled() and dtype not in ("int32", "int64"):
       from .autograd.function import Cast
-      return Cast().apply(self, dtype)
-    return Tensor(self._impl.cast(dtype), requires_grad=False)
+      return Cast().apply(self, device, dtype, non_blocking)
+    impl = self._impl
+    # Convert on the GPU side when crossing the host boundary.
+    if device == "cpu" and dtype != self.dtype:
+      impl = impl.cast(dtype)
+    if device != self.device:
+      impl = impl.to(device, non_blocking)
+    if dtype != impl.dtype:
+      impl = impl.cast(dtype)
+    return Tensor(impl, requires_grad=False)
 
   def cpu(self):
     return self.to("cpu")
 
-  def cuda(self):
-    return self.to("cuda")
+  def cuda(self, device=0, *, non_blocking=False):
+    device = f"cuda:{device}" if isinstance(device, int) else device
+    return self.to(device, non_blocking=non_blocking)
 
   """
     Other
@@ -796,13 +821,19 @@ class Tensor(TensorBase):
   # """
   # Part 4
   # """
-  @tensor_op('matmul', 'MatMul')
-  def matmul(self, other, FunctionClass=None)->"Tensor":
+  def matmul(self, other):
     if not isinstance(other, Tensor):
       raise TypeError(f"Expected Tensor, got {type(other).__name__}")
-    
+    dtype = projection_dtype()
+    if (dtype and self.is_cuda and other.is_cuda and
+        self.dtype not in ("int32", "int64") and other.dtype not in ("int32", "int64")):
+      return self.to(dtype=dtype)._matmul(other.to(dtype=dtype))
+    return self._matmul(other)
+
+  @tensor_op('matmul', 'MatMul')
+  def _matmul(self, other, FunctionClass=None):
     return FunctionClass().apply(self, other)
-  
+
   def __matmul__(self, other)->"Tensor":    
     return self.matmul(other)
   

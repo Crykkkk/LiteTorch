@@ -1,6 +1,6 @@
 # LiteTorch
 
-LiteTorch extends the ClownpieceTorch course framework with a C++17 CPU tensor runtime, Python autograd, native FP32 kernels and reproducible comparisons against PyTorch eager. The original course snapshot is tagged `course-final`. See the [roadmap](docs/ROADMAP.md) and [CPU results](docs/CPU_BENCHMARK.md).
+LiteTorch extends the ClownpieceTorch course framework with a C++17 tensor runtime, Python autograd, native CPU kernels, an optional CUDA backend and comparisons against PyTorch eager. The original course snapshot is tagged `course-final`. See the [roadmap](docs/ROADMAP.md) and [CPU results](docs/CPU_BENCHMARK.md).
 
 ## Build and test
 
@@ -27,6 +27,38 @@ print(lt.build_info(), x.grad.shape)
 ```
 
 The default build uses a sequential CPU backend. Configure with `-DCT_PARALLEL_BACKEND=pool` and set `CT_NUM_THREADS=4` before running Python to test the worker pool. Use `-DLT_PORTABLE=ON` to disable architecture-specific intrinsics or `LT_DISABLE_SME=1` at process startup to keep NEON and skip SME. Rebuild after changing CMake options. The original import path and [course graders](tests/run_course.py) remain available.
+
+## CUDA backend
+
+The CUDA implementation is pending its first build and hardware validation. It targets SM80+ and defaults to SM89. Use a CUDA toolkit with NVCC 11.8+, cuBLAS development files, a compatible host C++ compiler, and the same Python environment for CMake and the benchmarks. The CPU and CUDA build directories both produce the in-place Python extension.
+
+```sh
+cmake -S . -B build/cuda -DLT_WITH_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES=89 -DCMAKE_BUILD_TYPE=Release -DPython_EXECUTABLE="$(command -v python)"
+cmake --build build/cuda --parallel 2
+python -m benchmarks.cuda --check-only --profile smoke --dtype all --output build/cuda/checks.json
+python -m benchmarks.cuda --profile projection --dtype all --output build/cuda/projection.json
+```
+
+```python
+import litetorch as lt
+
+lt.cuda.manual_seed(42)
+x = lt.randn([2, 64, 768], device="cuda:0", requires_grad=True)
+layer = lt.nn.Linear(768, 3072).cuda()
+target = lt.zeros([2, 64, 3072], device=x.device)
+with lt.autocast(dtype=lt.bfloat16):
+    prediction = layer(x).tanh()
+loss = lt.nn.MSELoss()(prediction.to(lt.float32), target)
+loss.backward()
+lt.cuda.synchronize()
+```
+
+- Each device owns one ordered stream. Use `x.to("cuda:0", non_blocking=True)` for staged uploads. The ring holds up to three 8 MiB pinned buffers. CPU reads and cross-device copies wait for completion. Pickles store portable CPU values.
+- `lt.cuda.memory_stats()` reports live and peak block capacity, idle blocks retained by LiteTorch, and allocation/reuse counts. The software cache has a 256 MiB limit per device. Driver reservations, CUDA contexts and cuBLAS workspace fall outside these counters. `empty_cache()` drains the device stream and trims idle storage.
+- `lt.autocast` selects the CUDA matmul and Linear dtype. The benchmark keeps FP32 parameters and updates, with FP32 accumulation for GEMM and reduced MSE. It uses the same input, initial state, loss and SGD learning rate in both frameworks. The FP16 case uses unscaled gradients.
+- `--check-only` runs numerical and memory checks. Timed runs also compare gradients and parameters after warmup and sampling. The `projection` profile uses 1,024 positions and 768 → 3,072 → 768 projections in a residual MLP. Tokens/s measures this MLP step.
+- `benchmarks` records CUDA event intervals on each framework's stream and synchronized wall times for the same calls. The event interval includes any gaps in submission. `--inner` sets calls per sample. `preallocated_gemm` alternates native and cuBLAS launches in C++ with one output buffer and at least ten launches per sample. GEMM throughput uses 2MNK per matrix. Bandwidth uses logical tensor bytes. FP32 comparisons disable TF32.
+- Regular operators dispatch to the handwritten kernels. `lt.cuda.cublas_matmul` exposes the forward-only reference explicitly.
 
 ## Original course materials
 

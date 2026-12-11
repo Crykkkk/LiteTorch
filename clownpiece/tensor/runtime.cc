@@ -1,4 +1,8 @@
 #include "runtime.h"
+#ifdef LT_WITH_CUDA
+#include "cuda/runtime.h"
+#endif
+#include <charconv>
 
 #include <array>
 #include <cmath>
@@ -100,7 +104,13 @@ constexpr const char* names[] = {"float32", "float16", "bfloat16", "int32", "int
 }  // namespace
 
 Allocator& allocator(Device device) {
-  if (device != Device::CPU) throw std::runtime_error("CUDA backend is unavailable in this build");
+  if (device.is_cuda()) {
+#ifdef LT_WITH_CUDA
+    return cuda::allocator_for(device);
+#else
+    throw std::runtime_error("CUDA backend is unavailable in this build");
+#endif
+  }
   static CpuAllocator cpu;
   return cpu;
 }
@@ -116,7 +126,13 @@ DType parse_type(const std::string& name) {
 
 Device parse_device(const std::string& name) {
   if (name == "cpu") return Device::CPU;
-  if (name == "cuda" || name == "cuda:0") return Device::CUDA;
+  if (name == "cuda") return Device::CUDA;
+  if (name.compare(0, 5, "cuda:") == 0 && name.size() > 5 && name[5] != '-') {
+    int index;
+    const char* end = name.data() + name.size();
+    auto result = std::from_chars(name.data() + 5, end, index);
+    if (result.ec == std::errc() && result.ptr == end) return Device::cuda(index);
+  }
   throw std::invalid_argument("Unsupported device: " + name);
 }
 

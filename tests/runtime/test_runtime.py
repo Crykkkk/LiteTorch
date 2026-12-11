@@ -16,11 +16,12 @@ def test_public_api_and_errors():
     assert a.device == "cpu" and a.dtype == lt.float32
     assert a.cpu() is a and a.to(dtype=lt.float32) is a
     assert a.nbytes == 48
-    assert not lt.build_info()["cuda"]
-    with pytest.raises(RuntimeError, match="CUDA"):
-        a.cuda()
-    with pytest.raises(RuntimeError, match="CUDA"):
-        lt.empty([0], device="cuda:0")
+    if not lt.build_info()["cuda"]:
+        assert lt.cuda.device_count() == 0
+        with pytest.raises(RuntimeError, match="CUDA"):
+            a.cuda()
+        with pytest.raises(RuntimeError, match="CUDA"):
+            lt.empty([0], device="cuda:0")
     with pytest.raises(ValueError):
         a.to(dtype="imaginary")
     with pytest.raises(OverflowError):

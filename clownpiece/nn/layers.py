@@ -3,6 +3,7 @@
 from typing import Optional
 from clownpiece.tensor import Tensor, empty, ones, zeros
 from clownpiece.autograd import no_grad
+from clownpiece.amp import projection_dtype
 from clownpiece.nn.module import Module, Parameter, Buffer
 from . import init
 import math
@@ -29,6 +30,12 @@ class Linear(Module):
       init.uniform_(self.bias, -bound, bound)
 
   def forward(self, x: Tensor) -> Tensor:
+    if x.is_cuda and self.bias is not None and x.dim() > 0:
+      from clownpiece.autograd.cuda import Linear
+      dtype = projection_dtype()
+      if dtype and x.dtype not in ("int32", "int64"):
+        return Linear.dispatch(x.to(dtype=dtype), self.weight.to(dtype=dtype), self.bias.to(dtype=dtype))
+      return Linear.dispatch(x, self.weight, self.bias)
     output = x @ self.weight.transpose(-1, -2)
     if self.bias is not None:
       output = output + self.bias
@@ -91,6 +98,12 @@ class LayerNorm(Module):
     def forward(self, x: Tensor) -> Tensor:
       if len(x) % self.num_features != 0:
         raise ValueError("input size must be divisible by num_features")
+      if x.is_cuda:
+        from clownpiece.autograd.cuda import LayerNorm
+        if projection_dtype() and x.dtype in ("float16", "bfloat16") and (
+            self.weight is None or self.weight.dtype == "float32"):
+          x = x.to(dtype="float32")
+        return LayerNorm.dispatch(x, self.weight, self.bias, self.num_features, self.eps)
       original_shape = list(x.shape)
       flattened = x.reshape([-1, self.num_features])
       mean = flattened.mean(-1, keepdims=True)
