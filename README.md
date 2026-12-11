@@ -30,7 +30,7 @@ The default build uses a sequential CPU backend. Configure with `-DCT_PARALLEL_B
 
 ## CUDA backend
 
-The CUDA implementation is pending its first build and hardware validation. It targets SM80+ and defaults to SM89. Use a CUDA toolkit with NVCC 11.8+, cuBLAS development files, a compatible host C++ compiler, and the same Python environment for CMake and the benchmarks. The CPU and CUDA build directories both produce the in-place Python extension.
+For the first RTX 4090 measurements, see [CUDA results](docs/CUDA_BENCHMARK.md). The backend targets SM80+ and defaults to SM89. Use a CUDA toolkit with NVCC 11.8+, cuBLAS development files, a compatible host C++ compiler, and the same Python environment for CMake and the benchmarks. The CPU and CUDA build directories both produce the in-place Python extension.
 
 ```sh
 cmake -S . -B build/cuda -DLT_WITH_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES=89 -DCMAKE_BUILD_TYPE=Release -DPython_EXECUTABLE="$(command -v python)"
