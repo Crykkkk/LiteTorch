@@ -1,5 +1,6 @@
 #include "ops.h"
 #include "gemm_control.h"
+#include "graph.h"
 #include "runtime.h"
 #include "training.h"
 #include <climits>
@@ -107,10 +108,18 @@ void bind_flash(py::module_& m);
 void bind_fused(py::module_& m);
 
 void bind_cuda(py::module_& m) {
-    bind_flash(m);
-    bind_fused(m);
     namespace gpu = at::cuda;
     using Release = py::call_guard<py::gil_scoped_release>;
+    m.def("cuda_graph_ready", &gpu::graph_backend_ready);
+    py::class_<gpu::StepGraph>(m, "_CudaStepGraph")
+        .def(py::init([](const std::vector<Tensor>& inputs, const std::vector<Tensor>& weights,
+                         std::optional<float> lr, bool fuse, py::function record) {
+            return gpu::StepGraph(inputs, weights, lr, fuse, [&] { return record().cast<std::vector<Tensor>>(); });
+        }))
+        .def("replay", &gpu::StepGraph::replay, Release())
+        .def("stats", &gpu::StepGraph::stats);
+    bind_flash(m);
+    bind_fused(m);
     py::class_<VocabLoss>(m, "_VocabLoss").def("backward", &VocabLoss::backward);
     m.def("cuda_vocab_loss", &vocab_loss, Release());
     m.def("cuda_begin_gemm_tuning", &gpu::begin_gemm_tuning);

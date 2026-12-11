@@ -16,7 +16,7 @@ from . import source_version
 from .gpt import GPT, GPTConfig, TorchGPT, match_parameters
 
 
-def workload(backend, precision, mode, seed):
+def workload(backend, precision, mode, seed, cuda_graph=False, fuse_sgd=True):
     config = GPTConfig.preset("gpt2")
     ids = np.random.default_rng(seed).integers(config.vocab_size, size=(1, 1025))
     x, y = (np.ascontiguousarray(s) for s in (ids[:, :-1], ids[:, 1:]))
@@ -52,7 +52,11 @@ def workload(backend, precision, mode, seed):
         opt = lt.optim.SGD(model.parameters(), lr=3e-4)
         x, y = lt.from_numpy(x, device="cuda"), lt.from_numpy(y, device="cuda")
 
+        replay = lt.cuda.GPTStep(model, precision=precision, lr=3e-4, fuse_sgd=fuse_sgd) if cuda_graph else None
+
         def step(mark):
+            if replay:
+                return replay(x, y)
             opt.zero_grad()
             with lt.autocast(precision if mixed else "float16", enabled=mixed):
                 loss = model(x, targets=y)
@@ -64,6 +68,7 @@ def workload(backend, precision, mode, seed):
             opt.step()
             return loss
 
+        step.graph = replay
     return model, step
 
 
@@ -95,7 +100,8 @@ def run(args):
     sync = torch.cuda.synchronize if pytorch else lt.cuda.synchronize
     context = nullcontext() if pytorch else lt.cuda.matmul_backend(args.backend)
     with context:
-        model, step = workload(args.backend, args.precision, args.mode, args.seed)
+        model, step = workload(args.backend, args.precision, args.mode, args.seed,
+                               args.cuda_graph, not args.no_fuse_sgd)
         sync()
         start = perf_counter()
         loss = step(None)
@@ -106,6 +112,8 @@ def run(args):
         del loss
         plans, tuning_ms = [], 0.0
         if args.tune:
+            if args.cuda_graph:
+                step.graph.clear()
             start = perf_counter()
             plans = lt.cuda.autotune_gemm(lambda: step(None))
             sync()
@@ -114,13 +122,16 @@ def run(args):
             step(None)
         sync()
         (torch.cuda.reset_peak_memory_stats if pytorch else lt.cuda.reset_peak_memory_stats)()
-        times = []
+        times, submitted = [], []
+        before = None if pytorch else lt.cuda.memory_stats()
         for _ in range(args.repeats):
             start = perf_counter()
             loss = step(None)
+            submitted.append((perf_counter() - start) * 1000)
             sync()
             times.append((perf_counter() - start) * 1000)
             del loss
+        after = None if pytorch else lt.cuda.memory_stats()
         peak = (torch.cuda.max_memory_allocated() if pytorch else lt.cuda.memory_stats()["peak_bytes"])
         loss = step(None)
         sync()
@@ -131,7 +142,7 @@ def run(args):
         events = [(torch.cuda.Event(enable_timing=True) if pytorch else lt.cuda.Event())
                   for _ in range(4)]
         stages = []
-        for _ in range(12):
+        for _ in range(0 if args.cuda_graph else 12):
             it = iter(events)
             def mark():
                 next(it).record()
@@ -141,7 +152,12 @@ def run(args):
             sync()
             stages.append([a.elapsed_time(b) for a, b in zip(events, events[1:])])
         gemms = []
-        if not pytorch:
+        graph = None
+        if args.cuda_graph:
+            graph = step.graph.stats()
+            if graph["replays"] != args.warmup + args.repeats + 2 - 2 * args.tune:
+                raise AssertionError("Expected a CUDA graph launch for each untuned step")
+        elif not pytorch:
             for _ in range(6):
                 with lt.cuda.gemm_trace() as rows:
                     step(None)
@@ -162,6 +178,7 @@ def run(args):
         fused_norm=os.getenv("LT_FUSED_NORM") != "0",
         vocab_loss=os.getenv("LT_VOCAB_LOSS") != "0")
     report = dict(execution=execution, tf32=args.backend == "tf32" or torch.backends.cuda.matmul.allow_tf32,
+                  graph=graph, submit_ms=submitted, allocator_before=before, allocator_after=after,
                   gemm_plans=plans, tuning_warmup_ms=tuning_ms,
                   fp16_reduction=str(torch.backends.cuda.matmul.allow_fp16_reduced_precision_reduction),
                   bf16_reduction=str(torch.backends.cuda.matmul.allow_bf16_reduced_precision_reduction),
@@ -171,7 +188,7 @@ def run(args):
                   peak_bytes=peak, samples_ms=times, p50_ms=float(np.median(times)),
                   p90_ms=float(np.percentile(times, 90)), stages_ms=stages,
                   stage_names=["zero_forward_loss", "backward", "update"])
-    print("p50, p90, stages", report["p50_ms"], report["p90_ms"], np.median(stages, axis=0))
+    print("p50, p90, stages", report["p50_ms"], report["p90_ms"], np.median(stages, axis=0) if stages else graph)
     args.output.write_text(json.dumps(report, indent=2, allow_nan=False) + "\n")
 
 
@@ -183,6 +200,8 @@ if __name__ == "__main__":
                                          "max-autotune-no-cudagraphs"], default="eager")
     parser.add_argument("--relaxed", action="store_true", help="Allow TF32 for FP32, or keep default low precision reductions")
     parser.add_argument("--seed", type=int, default=2026)
+    parser.add_argument("--cuda-graph", action="store_true", help="Replay the entire SGD step")
+    parser.add_argument("--no-fuse-sgd", action="store_true", help="Separate gradient casts from SGD")
     parser.add_argument("--tune", action="store_true", help="Use two warmup steps for native GEMM search")
     parser.add_argument("--warmup", type=int, default=8)
     parser.add_argument("--repeats", type=int, default=31)
@@ -190,6 +209,10 @@ if __name__ == "__main__":
     args = parser.parse_args()
     if args.backend != "torch" and (args.mode != "eager" or args.relaxed):
         parser.error("Compilation and default-precision reductions apply only to PyTorch")
+    if args.cuda_graph and (args.backend != "native" or (args.tune and args.warmup < 3)):
+        parser.error("CUDA Graph needs native and one post-tuning warmup")
+    if args.no_fuse_sgd and not args.cuda_graph:
+        parser.error("--no-fuse-sgd requires --cuda-graph")
     if args.tune and (args.backend != "native" or args.warmup < 2):
         parser.error("--tune requires native with at least two warmup steps")
     if args.backend == "tf32" and args.precision != "float32":

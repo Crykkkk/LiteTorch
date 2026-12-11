@@ -155,7 +155,7 @@ class Trainer:
     """Single-device GPT trainer. Each recorded step consumes a full effective batch."""
 
     def __init__(self, model_config: GPTConfig, config: TrainConfig, dataset: TokenDataset,
-                 *, device: str = "cpu"):
+                 *, device: str = "cpu", cuda_graph: bool = False):
         if device == "cuda":
             device = "cuda:0"
         if device != "cpu" and not device.startswith("cuda:"):
@@ -164,6 +164,11 @@ class Trainer:
             raise ValueError("Mixed-precision projections require CUDA")
         dataset.validate_length(model_config.block_size)
         self.model = GPT(model_config, seed=config.seed, device=device)
+        # Replay deterministic forward/backward only. AdamW step counters,
+        # clipping, nonfinite checks and loss scaling remain live on the host.
+        self.graph_step = (lt.cuda.GPTStep(self.model, precision=config.dtype)
+                           if cuda_graph and device.startswith("cuda:") and config.grad_accum == 1
+                           and not model_config.dropout and config.dtype != lt.float16 else None)
         self.config = config
         self.dataset = dataset
         self.device = device
@@ -196,10 +201,13 @@ class Trainer:
     def step(self) -> int:
         return len(self.train_history)
 
+    def _batch(self, split):
+        cfg = self.model.config
+        return self.dataset.sample(split, self._rngs[split], self.config.batch_size,
+                                   cfg.block_size, cfg.vocab_size, device=self.device)
+
     def _batch_loss(self, split: str):
-        model = self.model.config
-        x, y = self.dataset.sample(split, self._rngs[split], self.config.batch_size,
-                                   model.block_size, model.vocab_size, device=self.device)
+        x, y = self._batch(split)
         mixed = self.config.dtype != lt.float32
         with lt.autocast(self.config.dtype if mixed else lt.float16, enabled=mixed):
             return self.model(x, targets=y)
@@ -230,6 +238,9 @@ class Trainer:
         losses = []
         try:
             for _ in range(self.config.grad_accum):
+                if self.graph_step is not None:
+                    losses.append(self.graph_step(*self._batch("train")))
+                    continue
                 loss = self._batch_loss("train")
                 losses.append(lt.Tensor(loss, requires_grad=False))
                 scaled = loss * loss_factor if loss_factor != 1 else loss
@@ -488,6 +499,7 @@ def main(argv=None):
                 "grad_accum": "microbatches per training step",
             }.get(field.name)
             parser.add_argument(option, type=type(field.default), help=help_text)
+    parser.add_argument("--cuda-graph", action="store_true", help="Replay eligible CUDA forward and backward passes")
     args = parser.parse_args(argv)
     model_options = {f.name: getattr(args, f.name) for f in fields(GPTConfig)
                      if getattr(args, f.name) is not None}
@@ -523,7 +535,7 @@ def main(argv=None):
             dataset = TokenDataset.from_directory(directory, token_dtype or "uint16")
         else:
             dataset = TokenDataset.synthetic(model_config)
-        trainer = Trainer(model_config, config, dataset, device=device or "cpu")
+        trainer = Trainer(model_config, config, dataset, device=device or "cpu", cuda_graph=args.cuda_graph)
         if args.resume:
             trainer.load_checkpoint(args.resume)
         if args.steps < trainer.step:

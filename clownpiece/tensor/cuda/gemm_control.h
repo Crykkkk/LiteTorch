@@ -9,6 +9,7 @@ namespace at::cuda {
 
 // Policy and instrumentation belong to the calling host thread.
 std::string set_matmul_backend(const std::string& name);
+bool graph_backend_ready();
 void begin_gemm_tuning();
 void rank_gemm_tuning(int limit, int mib);
 void finish_gemm_tuning(bool commit);

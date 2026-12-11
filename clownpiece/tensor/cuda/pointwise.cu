@@ -1,4 +1,5 @@
 #include "pointwise_layout.cuh"
+#include "graph.h"
 
 #include <cmath>
 #include <stdexcept>
@@ -700,7 +701,38 @@ void fill(const Tensor& dst, float value) {
   });
 }
 
+void pack_inputs(const std::vector<GraphInput>& inputs, const Tensor& status) {
+  const auto device = status.device();
+  for (const auto& in : inputs) {
+    if (in.source.device() != device || !is_integer(in.source.type()) ||
+        in.source.get_shape() != in.packed.get_shape())
+      throw std::invalid_argument("Expected matching integer graph inputs");
+  }
+  auto exec = stream(device);
+  auto* failed = ptr<int>(status);
+  check(cudaMemsetAsync(failed, 0, sizeof(int), exec), "reset batch status");
+  for (const auto& in : inputs) {
+    const auto& x = in.source;
+    auto launch = [&](auto* data, auto map) {
+      compact_ids<<<blocks_for(x.numel()), kThreads, 0, exec>>>(
+          data, ptr<int>(in.packed), x.numel(), in.extent, map, failed);
+    };
+    auto pack = [&](auto* data) {
+      if (x.is_contiguous()) launch(data, Flat<1>{});
+      else launch(data, make_layout<1>({&x}));
+    };
+    if (x.type() == DType::Int32) pack(ptr<int32_t>(x));
+    else pack(ptr<int64_t>(x));
+  }
+  check_launch("pack graph inputs");
+  int result;
+  check(cudaMemcpyAsync(&result, failed, sizeof(int), cudaMemcpyDeviceToHost, exec), "read batch status");
+  check(cudaStreamSynchronize(exec), "validate graph inputs");
+  if (result) throw std::out_of_range("Token, target or position outside embedding range");
+}
+
 void prepare_indices(const Tensor& index, int extent, Tensor& ids) {
+  if (capture_indices(index, extent, ids)) return;
   auto exec = stream(index.device());
   dispatch_type(index.type(), [&](auto tag) {
     using I = typename decltype(tag)::type;

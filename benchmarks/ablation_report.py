@@ -23,7 +23,11 @@ def summarize(folder):
         result = dict(p50_ms=row["p50_ms"], p90_ms=row["p90_ms"],
                       tokens_per_second=1024000 / row["p50_ms"], first_ms=row["first_ms"],
                       peak_mib=row["peak_bytes"] / 2**20,
-                      stages_ms=np.median(row["stages_ms"], axis=0).tolist())
+                      stages_ms=np.median(row["stages_ms"], axis=0).tolist() if row["stages_ms"] else [])
+        if row.get("submit_ms"):
+            result["submit_ms"] = float(np.median(row["submit_ms"]))
+        if row.get("graph"):
+            result["graph"] = row["graph"]
         if row.get("gemm_plans"):
             result.update(gemm_plans=row["gemm_plans"], tuning_warmup_ms=row["tuning_warmup_ms"])
         # Every GPT-2 Small parameter has at least 256 elements. The runner

@@ -2,6 +2,7 @@
 from contextlib import contextmanager
 
 from clownpiece import Tensor, tensor_impl as _C
+from .cuda_graph import GPTStep
 
 
 def _device(device):

@@ -1,0 +1,122 @@
+"""Single-slot CUDA Graph for deterministic GPT forward, backward and optional SGD."""
+from threading import Lock
+from time import perf_counter
+import math
+
+from clownpiece import tensor_impl as cp
+from clownpiece.autograd import is_grad_enabled, no_grad
+from clownpiece.autograd.flash import use_flash
+from clownpiece.amp import autocast
+from clownpiece.tensor import Tensor, empty
+
+
+class GPTStep:
+    """Run one fresh batch per call. lr=None leaves the update to the caller.
+
+    The first eligible call records and launches once. Other shapes fall back
+    to eager execution. Losses are snapshots. Like zero_grad followed by an
+    in-place backward, gradient buffers are borrowed until the next replay.
+    Call clear() before changing the model structure or retuning its GEMMs.
+    """
+
+    def __init__(self, model, *, precision="float32", lr=None, fuse_sgd=True):
+        from .gpt import GPT
+        if type(model) is not GPT or not model.token_embedding.weight.is_cuda:
+            raise ValueError("GPTStep requires a CUDA GPT model")
+        if precision not in ("float32", "float16", "bfloat16"):
+            raise ValueError("Unsupported precision")
+        if lr is not None and (not math.isfinite(lr) or lr < 0):
+            raise ValueError("Invalid SGD learning rate")
+        self.model, self.precision, self.lr = model, precision, lr
+        self.fuse_sgd = fuse_sgd
+        self._lock = Lock()
+        self._graph = self._key = None
+        self._mask = None
+        self._refs = self._outputs = ()
+        self.captures = self.replays = self.fallbacks = 0
+        self.capture_ms = 0.0
+
+    def clear(self):
+        with self._lock:
+            self._graph = self._key = None
+            self._mask = None
+            self._refs = self._outputs = ()
+
+    def stats(self):
+        details = self._graph.stats() if self._graph else (0, 0, 0, 0, 0)
+        return dict(captures=self.captures, replays=self.replays, fallbacks=self.fallbacks,
+                    capture_ms=self.capture_ms, nodes=details[0], arena_bytes=details[1],
+                    blocks=details[2], allocation_requests=details[3], fused_updates=details[4])
+
+    def _backward(self, x, y):
+        mixed = self.precision != "float32"
+        with autocast(self.precision if mixed else "float16", enabled=mixed):
+            loss = self.model(x, targets=y)
+        loss.backward(retain_graph=False)
+        return Tensor(loss, requires_grad=False)
+
+    def _capture(self, tokens, params):
+        start = perf_counter()
+        model = self.model
+        length = tokens.shape[1]
+        cfg = model.config
+        if not use_flash(self.precision, cfg.n_embd // cfg.n_head, 0):
+            model._mask(length, tokens.device)
+        # Distinct placeholders even when the first batch aliases x and y.
+        x, y = (empty(tokens.shape, device=tokens.device, dtype="int32") for _ in range(2))
+        inputs = [x._impl, y._impl, model._positions[:length]._impl]
+        outputs = []
+
+        def record():
+            loss = self._backward(x, y)
+            outputs.extend([loss, *(p.grad for p in params)])
+            return [t._impl for t in outputs]
+
+        try:
+            self._graph = cp._CudaStepGraph(inputs, [p._impl for p in params], self.lr, self.fuse_sgd, record)
+        finally:
+            for p in params:
+                p.grad = None
+        self._mask = model._mask_cache  # keep the recorded mask alive across eager fallbacks
+        self._outputs = outputs
+        self.capture_ms += 1000 * (perf_counter() - start)
+        self.captures += 1
+
+    def __call__(self, tokens, targets):
+        if not is_grad_enabled():
+            raise RuntimeError("GPTStep needs gradient tracking")
+        with self._lock:
+            model = self.model
+            params = tuple(model.parameters())
+            for p in params:
+                p.grad = None
+            state = model.__lt_graph_state__()
+            # Tensor equality is elementwise. Pin and compare actual storage
+            # wrappers by identity so replacement cannot replay stale pointers.
+            refs = (model._positions._impl, *(p._impl for p in params))
+            key = (tuple(tokens.shape), tokens.device, self.precision, self.lr, self.fuse_sgd, state)
+            changed = (len(refs) != len(self._refs) or
+                       any(a is not b for a, b in zip(refs, self._refs)))
+            eligible = (cp.cuda_graph_ready() and model.training and state is not None and tokens.dim() == 2
+                        and tokens.shape == targets.shape and tokens.device == targets.device
+                        and tokens.is_cuda and tokens.dtype in ("int32", "int64")
+                        and targets.dtype in ("int32", "int64") and all(p.requires_grad for p in params))
+            if not eligible or (self._graph and (changed or key != self._key)):
+                self.fallbacks += 1
+                loss = self._backward(tokens, targets)
+                if self.lr is not None:
+                    with no_grad():
+                        for p in params:
+                            if p.grad is not None:
+                                p.add_(p.grad, alpha=-self.lr)
+                return loss
+
+            if not self._graph:
+                self._capture(tokens, params)
+                self._key, self._refs = key, refs
+            self._graph.replay(tokens._impl, targets._impl)
+            self.replays += 1
+            for p, grad in zip(params, self._outputs[1:]):
+                p.grad = grad
+            with no_grad():
+                return self._outputs[0].clone()

@@ -24,7 +24,7 @@ if(LT_WITH_CUDA)
     enable_language(CUDA)
     find_package(CUDAToolkit 11.8 REQUIRED)
     target_sources(litetorch_core PRIVATE
-        ${core}/cuda/runtime.cu ${core}/cuda/pointwise.cu ${core}/cuda/reduce.cu
+        ${core}/cuda/runtime.cu ${core}/cuda/graph.cu ${core}/cuda/pointwise.cu ${core}/cuda/reduce.cu
         ${core}/cuda/gemm.cu ${core}/cuda/training.cu ${core}/cuda/indexing.cu
         ${core}/cuda/flash.cu ${core}/cuda/flash_fp32.cu ${core}/cuda/fused.cu)
     target_compile_definitions(litetorch_core PUBLIC LT_WITH_CUDA)

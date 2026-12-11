@@ -110,6 +110,38 @@ __global__ void accumulate(const T* grad, const int* ids, float* dx, unsigned co
   }
 }
 
+// For short batches, one CTA per candidate row ballots matching positions.
+// Only the first occurrence writes. The same input order is used on every
+// replay, including the scatter into an existing tied-head gradient.
+__global__ void ordered_rows(const float* grad, const int* ids, float* dx, int n, int width, int extent) {
+  __shared__ unsigned matches[64];  // at most 2048 positions
+  const int row = blockIdx.x, id = ids[row];
+  if (unsigned(id) >= unsigned(extent)) return;
+  bool earlier = false, later = false;
+  for (int base = 0; base < n; base += blockDim.x) {
+    const int i = base + threadIdx.x;
+    const bool hit = i < n && ids[i] == id;
+    earlier |= hit && i < row;
+    later |= hit && i > row;
+    unsigned mask = __ballot_sync(0xffffffff, hit && i > row);
+    if (threadIdx.x % 32 == 0) matches[i / 32] = mask;
+  }
+  if (__syncthreads_or(earlier)) return;
+  const bool repeated = __syncthreads_or(later);
+  for (int col = threadIdx.x; col < width; col += blockDim.x) {
+    float sum = dx[id * width + col] + grad[row * width + col];
+    if (repeated) {
+      for (int w = row / 32; w * 32 < n; ++w) {
+        for (unsigned bits = matches[w]; bits; bits &= bits - 1) {
+          const int pos = w * 32 + __ffs(bits) - 1;
+          sum += grad[pos * width + col];
+        }
+      }
+    }
+    dx[id * width + col] = sum;
+  }
+}
+
 }  // namespace
 
 void indexed_read(const Tensor& x, const Tensor& ids, int dim, IndexMode mode, Tensor& out) {
@@ -131,6 +163,13 @@ void indexed_backward(const Tensor& grad, const Tensor& ids, int dim, IndexMode 
   }
   const Tensor values = scalar ? grad : grad.contiguous();
   auto queue = stream(dx.device());
+  if (mode == IndexMode::Embedding && !scalar && grad.type() == DType::Float32 &&
+      ids.numel() > 1 && ids.numel() <= 2048 && dx.size(1) >= 64) {
+    ordered_rows<<<ids.numel(), 256, 0, queue>>>(ptr<float>(values), ptr<int>(ids), ptr<float>(dx),
+                                                 ids.numel(), dx.size(1), dx.size(0));
+    check_launch("ordered embedding gradient");
+    return;
+  }
   auto launch = [&](auto* data) {
     auto run = [&](auto map, bool unique) {
       accumulate<<<blocks_for(grad.numel()), kThreads, 0, queue>>>(

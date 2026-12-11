@@ -1,5 +1,6 @@
 #include "common.cuh"
 #include "runtime.h"
+#include "graph.h"
 
 #include <algorithm>
 #include <array>
@@ -252,7 +253,10 @@ __global__ void normals(T* dst, int n, uint64_t seed, uint64_t first) {
 
 }  // namespace
 
-Allocator& allocator_for(Device device) { return context(device); }
+Allocator& allocator_for(Device device) {
+    if (auto* arena = recording_allocator(device)) return *arena;
+    return context(device);
+}
 
 std::pair<uint64_t, uint64_t> pool_reservation(Device device) {
     activate(device);
@@ -268,6 +272,7 @@ std::pair<uint64_t, uint64_t> pool_reservation(Device device) {
 
 cudaStream_t stream(Device device) {
     activate(device);
+    if (auto s = recording_stream(device)) return static_cast<cudaStream_t>(s);
     return context(device).pool->queue;
 }
 
@@ -300,6 +305,7 @@ void transfer(const Tensor& dst, const Tensor& src, bool non_blocking) {
     auto* to = static_cast<char*>(dst.get_storage().raw()) + size_t(dst.get_offset()) * width;
     auto* from = static_cast<char*>(src.get_storage().raw()) + size_t(src.get_offset()) * width;
     auto device = dst.device().is_cuda() ? dst.device() : src.device();
+    if (recording_stream(device)) throw std::logic_error("Host transfers cannot be captured");
     auto queue = stream(device);
     if (src.device().is_cuda() && dst.device().is_cuda()) {
         // Portable across PCIe topologies and private pools without peer access.

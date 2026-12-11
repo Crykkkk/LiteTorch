@@ -1,0 +1,168 @@
+"""Replay must read new batches, update once, and preserve the eager gradient contract."""
+import gc
+
+import numpy as np
+import pytest
+
+import litetorch as lt
+from litetorch.gpt import GPT, GPTConfig
+from litetorch.training import TokenDataset, TrainConfig, Trainer
+
+pytestmark = pytest.mark.skipif(not lt.cuda.is_available(), reason="CUDA required")
+
+
+def config(heads=2, dropout=0.0):
+    return GPTConfig(vocab_size=257, block_size=96, n_layer=2, n_head=heads, n_embd=128, dropout=dropout)
+
+
+def batch(seed, length=64):
+    # Non-contiguous views, including a nonzero target offset and repeated IDs.
+    dtype = np.int32 if seed % 2 else np.int64
+    ids = np.random.default_rng(seed).integers(19, size=(2, length + 1), dtype=dtype)
+    z = lt.from_numpy(ids, device="cuda")
+    return z[:, :-1], z[:, 1:]
+
+
+def eager(model, x, y, dtype, lr):
+    opt = lt.optim.SGD(model.parameters(), lr=lr)
+    opt.zero_grad()
+    with lt.autocast(dtype if dtype != lt.float32 else lt.float16, enabled=dtype != lt.float32):
+        loss = model(x, targets=y)
+    loss.backward(retain_graph=False)
+    opt.step()
+    return loss.item()
+
+
+@pytest.mark.parametrize("dtype,heads,fuse", [
+    (lt.float32, 2, True), (lt.float16, 2, True), (lt.bfloat16, 2, True),
+    (lt.bfloat16, 2, False), (lt.float32, 4, False)])
+def test_steps_match_eager(dtype, heads, fuse):
+    a, b = (GPT(config(heads), device="cuda", seed=7) for _ in range(2))
+    step = lt.cuda.GPTStep(a, precision=dtype, lr=0.002, fuse_sgd=fuse)
+    losses, expected = [], []
+    for i, length in enumerate((64, 64, 83, 64)):
+        x, y = batch(i, length)
+        if not i:
+            y = x
+        expected.append(eager(b, x, y, dtype, 0.002))
+        versions = [p._impl.version for p in a.parameters()]
+        losses.append(step(x, y))
+        for p, q, version in zip(a.parameters(), b.parameters(), versions):
+            assert p._impl.version == version + 1
+            np.testing.assert_allclose(p.numpy(), q.numpy(), atol=1e-6, rtol=1e-5)
+            np.testing.assert_allclose(p.grad.numpy(), q.grad.numpy(), atol=2e-5, rtol=1e-4)
+        lt.cuda.empty_cache()
+    np.testing.assert_allclose([l.item() for l in losses], expected, atol=2e-6)
+    stats = step.stats()
+    assert (stats["captures"], stats["replays"], stats["fallbacks"]) == (1, 3, 1)
+    assert stats["nodes"] > 0 and stats["blocks"] < stats["allocation_requests"]
+    assert bool(stats["fused_updates"]) == (fuse and dtype != lt.float32 and lt.autograd.engine.native_enabled)
+
+
+@pytest.mark.parametrize("which", [0, 1])
+def test_bad_batch_is_atomic_and_reusable(which):
+    m = GPT(config(), device="cuda")
+    step = lt.cuda.GPTStep(m, lr=0.001)
+    x, y = batch(2)
+    step(x, y)
+    before = [p.numpy() for p in m.parameters()]
+    args = [x, y]
+    args[which] = lt.from_numpy(np.full(x.shape, -1 if which else 2**32, dtype=np.int64), device="cuda")
+    with pytest.raises(IndexError):
+        step(*args)
+    for p, old in zip(m.parameters(), before):
+        np.testing.assert_array_equal(p.numpy(), old)
+    step(x, y)
+    assert step.stats()["replays"] == 2
+
+
+def test_fallback_and_release(monkeypatch):
+    model = GPT(config(), device="cuda")
+    x, y = batch(3)
+    step = lt.cuda.GPTStep(model, lr=1e-4)
+    step(x, y)
+    with lt.cuda.matmul_backend("cublas"), lt.cuda.gemm_trace() as records:
+        step(x, y)
+    assert records and all(row[5] for row in records)
+    monkeypatch.setenv("LT_FLASH", "0")
+    step(x, y)
+    assert step.stats()["fallbacks"] == 2
+    step.clear()
+    assert step.stats()["nodes"] == 0
+    gc.collect()
+    base = lt.cuda.memory_stats()["active_bytes"]
+    step(x, y)
+    assert step.stats()["captures"] == 2
+    step.clear()
+    for p in model.parameters():
+        p.grad = None
+    gc.collect()
+    assert lt.cuda.memory_stats()["active_bytes"] <= base
+
+
+def test_capture_abort_recovers(monkeypatch):
+    m = GPT(config(), device="cuda")
+    step = lt.cuda.GPTStep(m, lr=0.01)
+    x, y = batch(1)
+    with monkeypatch.context() as patch:
+        def fail(*args, **kwargs):
+            raise RuntimeError("capture interrupted")
+        patch.setattr(m.blocks[0].attn, "forward", fail)
+        with pytest.raises(RuntimeError, match="capture interrupted"):
+            step(x, y)
+    assert np.isfinite(step(x, y).item())
+    assert step.stats()["captures"] == 1
+
+
+def test_dropout_does_not_freeze_rng():
+    m = GPT(config(dropout=0.2), device="cuda")
+    step = lt.cuda.GPTStep(m)
+    x, y = batch(1)
+    assert step(x, y).item() != step(x, y).item()
+    assert step.stats()["fallbacks"] == 2 and not step.stats()["captures"]
+
+
+def test_adamw_replay_and_checkpoint(tmp_path):
+    cfg = config()
+    data = TokenDataset.synthetic(cfg)
+    train = TrainConfig(dtype=lt.bfloat16, batch_size=1, grad_clip=0.03, seed=71)
+    a, b = (Trainer(cfg, train, data, device="cuda", cuda_graph=v) for v in (True, False))
+    for _ in range(3):
+        ra, rb = a.train_step(), b.train_step()
+        np.testing.assert_allclose([ra.loss, ra.grad_norm], [rb.loss, rb.grad_norm], rtol=5e-5)
+    path = tmp_path / "step.zip"
+    a.save_checkpoint(path)
+    expected = a.train_step()
+    a.load_checkpoint(path)
+    assert a.train_step().loss == pytest.approx(expected.loss, rel=1e-5)
+    assert a.graph_step.stats()["replays"] == 5
+
+
+def test_replaced_parameter_never_updates_old_storage():
+    m = GPT(config(), device="cuda")
+    step = lt.cuda.GPTStep(m, lr=0.002)
+    x, y = batch(2)
+    step(x, y)
+    old = m.ln_f.weight
+    saved = old.numpy()
+    m.ln_f.weight = lt.nn.Parameter(old.clone())
+    step(x, y)
+    assert step.stats()["fallbacks"] == 1
+    np.testing.assert_array_equal(old.numpy(), saved)
+    assert np.any(m.ln_f.weight.numpy() != saved)
+
+
+@pytest.mark.parametrize("count", [33, 257, 1024, 2048, 2049])
+def test_repeated_embedding_indices(count):
+    rng = np.random.default_rng(count)
+    ids = rng.integers(9, size=count, dtype=np.int64)
+    grad = rng.normal(size=(count, 67)).astype(np.float32)
+    table = lt.nn.Embedding(9, 67).cuda()
+    y = table(lt.from_numpy(ids, device="cuda"))
+    y.backward(lt.from_numpy(grad, device="cuda"), retain_graph=False)
+    ref = np.zeros((9, 67), dtype=np.float32)
+    np.add.at(ref, ids, grad)
+    if count <= 2048:
+        np.testing.assert_array_equal(table.weight.grad.numpy(), ref)
+    else:
+        np.testing.assert_allclose(table.weight.grad.numpy(), ref, atol=5e-5, rtol=1e-5)

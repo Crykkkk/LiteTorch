@@ -141,6 +141,7 @@ class TrainingPair:
         self.reference_inputs = (torch.from_numpy(x).to(device), torch.from_numpy(y).to(device))
         self.model = GPT(config, seed=seed, device=device)
         self.forward = self.model
+        self.graph_step = None
         self.reference = TorchGPT(config).to(device)
         for block in self.reference.blocks:
             block.attn.use_sdpa = torch_attention == "sdpa"
@@ -162,6 +163,9 @@ class TrainingPair:
                 if capture:
                     with lt.no_grad():
                         logits, states = self.model(tokens, return_hidden=True)
+                if self.graph_step is not None:
+                    loss = self.graph_step(tokens, targets)
+                    return (loss, logits, states) if capture else None
                 loss = self.forward(tokens, targets=targets)
             else:
                 logits = self.forward(tokens, return_hidden=capture)
@@ -287,6 +291,7 @@ def main():
     parser.add_argument("--torch-sgd", choices=("single", "fused"), default="single")
     parser.add_argument("--tune", action="store_true", help="Spend two warmup steps tuning CUDA GEMMs")
     parser.add_argument("--check-only", action="store_true")
+    parser.add_argument("--cuda-graph", action="store_true", help="Capture and replay the full SGD step")
     parser.add_argument("--replay", action="store_true", help="capture and replay the LiteTorch forward")
     parser.add_argument("--trace", type=Path, help="write a separate native backward trace for the first step")
     parser.add_argument("--output", type=Path)
@@ -312,8 +317,10 @@ def main():
         parser.error("Sequence length must not exceed block_size")
     cuda = device_info.type == "cuda"
     device = f"cuda:{device_info.index or 0}" if cuda else "cpu"
-    if args.tune and (not cuda or args.warmup < 2 or args.check_only):
-        parser.error("--tune requires CUDA timing with at least two warmup steps")
+    if args.cuda_graph and (not cuda or args.replay or args.trace):
+        parser.error("--cuda-graph needs CUDA and cannot be combined with --replay or --trace")
+    if args.tune and (not cuda or args.warmup < 2 + args.cuda_graph or args.check_only):
+        parser.error("--tune requires two warmups plus one for CUDA graph capture when enabled")
     if not cuda and args.precision != "float32":
         parser.error("Mixed precision requires a CUDA device")
     if cuda:
@@ -361,6 +368,8 @@ def main():
             lt.cuda.synchronize(device)
         metadata["capture_ms"] = (time.perf_counter_ns() - start) * 1e-6
         metadata["forward_ops"] = len(pair.forward.plan.nodes)
+    if args.cuda_graph:
+        pair.graph_step = lt.cuda.GPTStep(pair.model, precision=args.precision, lr=args.lr)
     with (lt.autograd.profile() if args.trace else nullcontext()) as traces:
         verification = {"first_step": pair.verify_step()}
     if args.trace:
@@ -370,6 +379,8 @@ def main():
     results = {}
     if not args.check_only:
         if args.tune:
+            if pair.graph_step:
+                pair.graph_step.clear()
             metadata["gemm_plans"] = lt.cuda.autotune_gemm(pair.candidate_step)
             for _ in range(2):
                 pair.reference_step()
@@ -382,6 +393,11 @@ def main():
             if stats["allocator"] is not None:
                 line += f"  {stats['allocator']['peak_bytes'] / (1 << 20):.2f} MiB peak allocated"
             print(line)
+    if args.cuda_graph:
+        metadata["cuda_graph"] = pair.graph_step.stats()
+        expected = 1 if args.check_only else args.warmup + args.repeats + 2 - 2 * args.tune
+        if metadata["cuda_graph"]["replays"] != expected:
+            raise AssertionError("Missing CUDA graph replay")
     if args.replay:
         info = pair.forward.cache_info()
         if info.fallbacks or info.hits != (1 if args.check_only else args.warmup + args.repeats + 2):

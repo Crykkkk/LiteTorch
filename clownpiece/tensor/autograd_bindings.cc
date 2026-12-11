@@ -1,4 +1,7 @@
 #include "autograd.h"
+#ifdef LT_WITH_CUDA
+#include "cuda/graph.h"
+#endif
 #include <pybind11/pybind11.h>
 #include <pybind11/stl.h>
 
@@ -365,6 +368,16 @@ class GraphTask {
             }
             Grads result;
             if (active && node) {
+#ifdef LT_WITH_CUDA
+                if (node->rule.op == Op::Cast && task.links[0].id != unused &&
+                    at::cuda::recording_stream(task.inputs.front()->device())) {
+                    auto& dst = tasks[task.links[0].id];
+                    if (dst.leaf && dst.pending == 1 && !dst.inputs[0]) {
+                        auto fused = at::cuda::capture_cast_update(impl(dst.owner), *task.inputs.front());
+                        if (fused) result.emplace_back(std::move(fused));
+                    }
+                }
+#endif
                 py::gil_scoped_release release;
                 node->rule.validate(node->name);
                 bool accumulated = false;
@@ -378,7 +391,7 @@ class GraphTask {
                     ++indexed_accumulations;
                     ++additions;
                     ++reused;
-                } else result = node->rule.backward(*task.inputs.front());
+                } else if (result.empty()) result = node->rule.backward(*task.inputs.front());
             } else if (active) {
                 result = call_python(task);
             }

@@ -481,6 +481,10 @@ std::string set_matmul_backend(const std::string& name) {
   return previous;
 }
 
+bool graph_backend_ready() {
+  return backend == Backend::Native && !tracing && tuner.phase == Tuner::Idle;
+}
+
 void begin_gemm_tuning() {
   if (tracing || tuner.phase != Tuner::Idle || backend != Backend::Native)
     throw std::logic_error("GEMM tuning requires an idle native backend");
