@@ -28,7 +28,7 @@
 - FP32 GEMM 用寄存器分块、下一块预取和双缓冲共享内存。FP16/BF16 路径用 WMMA、FP32 累加和对齐的 `cp.async`。按尺寸与物理步幅选择 GEMV、SIMT 或 Tensor Core 分块，覆盖转置、批量广播、偏移与尾块。Linear 把 bias 加到 FP32 累加值上再写回，反向直接计算 `dYᵀ X`。
 - 归约按行宽、行数和步幅选择子 warp、整块、跨块或按列路径。LayerNorm 用 Welford 统计量，缓存 FP32 均值与逆标准差，按需计算输入和仿射参数梯度。softmax 和 tanh 有专用反向，MSE 在 FP32 中归约并按需生成两侧梯度。卷积补齐图像展开与重叠累加。
 - `lt.autocast` 只对 CUDA 投影选择低精度，支持保留 FP32 参数和更新。训练对照使用同初值的 pre-norm 残差 MLP、MSE 和 SGD。保留 FP32、FP16、BF16 三种配置。当前范围包括单卡训练和显式跨卡拷贝。
-- Gather 和 Embedding 共用 CPU/CUDA 索引检查及反向累加。Gather 支持非连续输入和索引，Embedding 对齐时按 16 字节向量读取。反向使用前向保存的 int32 索引快照，重复位置以 FP32 原子加法累积，求和次序可能变化。交叉熵直接读取目标类别的 logit，低精度输入在 FP32 中计算损失。
+- Gather 和 Embedding 共用 CPU/CUDA 索引检查及反向累加。Gather 支持非连续输入和索引，Embedding 对齐时按 16 字节向量读取。反向使用前向保存的 int32 索引快照，通用路径以 FP32 原子加法累积重复位置。Phase 6 为常用 Embedding 形状增加有序归约。交叉熵直接读取目标类别的 logit，低精度输入在 FP32 中计算损失。
 - CPU 提供的索引在主机校验后异步上传。CUDA 提供的索引在设备上检查并压成 int32，主机同步读取一个错误标志，以便越界时立即抛出异常。对照程序把这段同步开销计入公开算子的延迟。
 - [批量验收入口](../benchmarks/cuda.py) 记录版本、设备、原始样本、p50/p90、数值误差、分配器和显存信息。常规入口与 PyTorch eager 对照，另用预分配输出做手写 GEMM 与 cuBLAS 的 C++ 循环对照。[RTX 4090 实测](CUDA_BENCHMARK.md)覆盖三种精度的四档形状。FP16 前向投影达到 cuBLAS 的 71.6%，输入梯度达到 62.6%。构建和命令见 [README](../README.md#cuda-backend)。
 
@@ -42,13 +42,14 @@
 
 - Tiny、Mini、GPT-2 Small 共用因果解码器。实现共享词表权重、混合精度投影、梯度累积、全局范数裁剪、AdamW、FP16 动态损失缩放、内存映射数据与原子检查点。
 - 同参数、同输入的 PyTorch 对照覆盖各层输出、logits、loss、全部参数梯度和更新。另有按字节训练的 AdamW 轨迹对照，LiteTorch 中途重建训练器并从 checkpoint 恢复。
-- `lt.compile` 可缓存并重放确定性 GPT 前向，分析中间值生命周期，并在条件满足时将转置、矩阵乘与偏置加法改写为 Linear。训练时启用 dropout 会回退到 eager。现阶段只生成 Python 前向程序，CUDA Graph 和设备代码生成仍待实施。
+- `lt.compile` 可缓存并重放确定性 GPT 前向，分析中间值生命周期，并在条件满足时将转置、矩阵乘与偏置加法改写为 Linear。训练时启用 dropout 会回退到 eager。该接口生成 Python 前向程序，Phase 6 另提供训练步的 CUDA Graph 接口。
 
 ## 4090 上的 Phase 2 回访和训练验收
 
 - 运行时与额外差分全部通过。对照了 GPT-2 Small 的 FP32、FP16 和 BF16 训练步，检查每层输出、全量梯度和更新。Mini 在高学习率下的多步偏差单独保留。见 [4090 实测、原始样本和复现命令](CUDA_TRAINING.md)。
 - 将矩阵乘对齐判断移到分发处。大词表交叉熵的梯度按行对齐，保持 50,257 个逻辑类别。共享词表先转换精度再转置，反向能直接在已分配的投影梯度上累加重复索引。
 - 已完成部分 Phase 5、6 工作。CUDA GELU、行级交叉熵、缩放掩码 softmax、全局范数与 AdamW 使用专用内核。CUDA 内存池跨同步保留工作集，单独报告使用量与保留量。
+
 ## Phase 5 · 以 GPT-2 训练步验证 CUDA 内核
 
 - 5A 用同一个 PTX MMA 原语构建 FP16 / BF16 GEMM 与注意力。按布局搬运，共享内存分块，沿较短的输出轴调度线程块。FP32 仍走 SIMT。
@@ -57,11 +58,13 @@
 - [Phase 5 实测与复现](PHASE5.md)记录了相对 [Phase 4 消融](GEMM_ABLATION.md)的变化。
 - [5D](PHASE5D.md) 扩展严格 FP32 投影、头维 64 的分块注意力和词表工作区。用两次预热按累计 GPU 耗时筛选矩乘，实测分块和 split-K，按设备、精度、形状、步幅和偏置缓存。TF32 单独启用。
 
-## 后续阶段与验收条件
+## Phase 6 · 执行与内存
 
-| 阶段 | 工作 | 何时进入下一阶段 |
-|---|---|---|
-| 6 · 执行与内存 | 依据 launch 和内存剖析选择缓冲区复用、重计算、算子融合与 CUDA Graph 捕获。 | 逐项消融，报告延迟、显存、构图成本和动态输入的回退行为。 |
-| 7 · 单卡训练对照 | 在同卡、同数据、同精度、同有效 batch 下对照 PyTorch eager 和 compile，分开报告编译冷启动和稳态。 | 公布可复现配置、tokens/s、step p50/p90、峰值显存、验证 loss 和达到同一 loss 的时间。 |
+- [CUDA Graph 训练与消融](PHASE6.md)覆盖 GPT 前向、反向和固定学习率 SGD。按张量生命周期复用图工作区，融合独占叶子的低精度梯度转换与 FP32 更新。
+- 新批次在启动前统一校验。固定形状可更换 token、标签、整数精度和输入步幅。形状改变、训练 dropout、后端切换或参数替换时回退。Trainer 在符合条件时重放前反向，保留 AdamW、梯度裁剪与断点恢复的原有语义。
+
+## Phase 7 · 单卡训练对照
+
+在同卡、同数据、同精度、同有效 batch 下对照 PyTorch eager 和 compile，分开报告编译冷启动和稳态。公布可复现配置、tokens/s、step p50/p90、峰值显存、验证 loss 和达到同一 loss 的时间。
 
 远端工作区限 `work/temp_torch`。单卡首轮数据保存在 `phase2-3ccf499/lt-4090.zip`。跨卡拷贝仍待多卡验证。

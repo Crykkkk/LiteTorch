@@ -1,6 +1,6 @@
 # LiteTorch
 
-LiteTorch extends the ClownpieceTorch course framework with a C++17 tensor runtime, native autograd, CPU and CUDA kernels, and a causal Transformer trainer. The [RTX 4090 training report](docs/CUDA_TRAINING.md) compares GPT-2 Small against PyTorch eager and SDPA with fused SGD. The [CPU training report](docs/TRAINING.md) covers the Apple M5 and the autograd engine. The original course snapshot is tagged `course-final`. See the [roadmap](docs/ROADMAP.md) and [CPU results](docs/CPU_BENCHMARK.md).
+LiteTorch extends the ClownpieceTorch course framework with a C++17 tensor runtime, native autograd, CPU and CUDA kernels, and a causal Transformer trainer. The [RTX 4090 training report](docs/PHASE6.md) compares GPT-2 Small against PyTorch eager and Inductor with SDPA and fused SGD. The [CPU training report](docs/TRAINING.md) covers the Apple M5 and the autograd engine. The original course snapshot is tagged `course-final`. See the [roadmap](docs/ROADMAP.md) and [CPU results](docs/CPU_BENCHMARK.md).
 
 ## Build and test
 
@@ -44,11 +44,15 @@ python -m benchmarks.gpt --profile gpt2 --batch-size 1 --sequence-length 128 --o
 
 ## CUDA backend
 
+On one RTX 4090, the [Phase 6 measurements](docs/PHASE6.md) show **78.6k tokens/s** for a full BF16 GPT-2 Small SGD step at batch size 1 and sequence length 1,024, or 99.1% of PyTorch Inductor throughput. A separate 1,000-step BF16 AdamW run on raw Shakespeare bytes sustained **58.4k tokens/s** including validation.
+
+LiteTorch captures a full GPT SGD step as a CUDA Graph. Use `step = lt.cuda.GPTStep(model, precision="bfloat16", lr=3e-4)` and call `loss = step(tokens, targets)` for each training batch. Omit `lr` to run forward and backward without updating the weights. The AdamW trainer accepts `--cuda-graph` for eligible FP32 and BF16 runs.
+
 [Phase 5D](docs/PHASE5D.md) adds strict FP32 tiled attention and GEMM, optional TF32 and shape-based tuning. Call `lt.cuda.autotune_gemm(step)` during warmup. It performs two real training steps and caches the selected tiles and split-K counts on the current host thread. Pass `--tune` to the CUDA GPT benchmark to include these steps in its warmup budget.
 
-On one RTX 4090, the [Phase 5 measurements](docs/PHASE5.md) put the handwritten BF16 GPT-2 Small training step at 64.4k tokens/s, compared with 50.4k for PyTorch eager with SDPA and fused SGD and 79.5k for Inductor in reduce-overhead mode. A separate 1,000-step AdamW run on raw Shakespeare bytes sustained 53.1k tokens/s including validation. See the [earlier ablation](docs/GEMM_ABLATION.md) for the previous kernels.
+See [Phase 5](docs/PHASE5.md) for the attention, GEMM and loss kernels and the [earlier ablation](docs/GEMM_ABLATION.md) for operator timings. The [GPT-2 and cuBLAS measurements](docs/CUDA_TRAINING.md) and the [original operator baseline](docs/CUDA_BENCHMARK.md) document earlier versions.
 
-See the [GPT-2 and cuBLAS measurements](docs/CUDA_TRAINING.md) and the [original operator baseline](docs/CUDA_BENCHMARK.md). The backend targets SM80+ and defaults to SM89. Use a CUDA toolkit with NVCC 11.8+, cuBLAS development files, a compatible host C++ compiler, and the same Python environment for CMake and the benchmarks. The CPU and CUDA build directories both produce the in-place Python extension.
+The backend targets SM80+ and defaults to SM89. Use a CUDA toolkit with NVCC 11.8+, cuBLAS development files, a compatible host C++ compiler, and the same Python environment for CMake and the benchmarks. The CPU and CUDA build directories both produce the in-place Python extension.
 
 ```sh
 cmake -S . -B build/cuda -DLT_WITH_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES=89 -DCMAKE_BUILD_TYPE=Release -DPython_EXECUTABLE="$(command -v python)"
