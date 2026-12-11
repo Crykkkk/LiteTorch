@@ -11,6 +11,7 @@ import time
 import numpy as np
 import torch
 import litetorch as lt
+from . import source_version
 from .workloads import PROFILES, TrainingPair, check, pair
 
 
@@ -138,12 +139,7 @@ def main():
     build = lt.build_info()
     torch.set_num_threads(build["threads"])
     profile = PROFILES[args.profile]
-    repo = Path(__file__).resolve().parents[1]
-    try:
-        revision = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=repo, text=True).strip()
-        dirty = bool(subprocess.check_output(["git", "status", "--porcelain"], cwd=repo))
-    except (OSError, subprocess.CalledProcessError):
-        revision = dirty = None
+    revision, dirty = source_version()
     metadata = dict(timestamp=datetime.now(timezone.utc).isoformat(), profile=args.profile, **vars(profile), device="cpu", dtype="float32",
                     python=platform.python_version(), platform=platform.platform(),
                     cpu=cpu_name(), logical_cpus=os.cpu_count(), torch=str(torch.__version__),

@@ -6,7 +6,6 @@ import gc
 import json
 from pathlib import Path
 import platform
-import subprocess
 import time
 
 import numpy as np
@@ -14,6 +13,7 @@ import torch
 
 import litetorch as lt
 from clownpiece import tensor_impl
+from . import source_version
 from .workloads import PROFILES, Profile, TrainingPair, pair
 
 
@@ -419,12 +419,7 @@ def main():
     torch.backends.cuda.matmul.allow_tf32 = False
     torch.backends.cuda.matmul.allow_fp16_reduced_precision_reduction = False
     torch.backends.cuda.matmul.allow_bf16_reduced_precision_reduction = False
-    try:
-        root = Path(__file__).resolve().parents[1]
-        revision = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=root, text=True).strip()
-        dirty = bool(subprocess.check_output(["git", "status", "--porcelain"], cwd=root))
-    except (OSError, subprocess.CalledProcessError):
-        revision = dirty = None
+    revision, dirty = source_version()
     metadata = dict(timestamp=datetime.now(timezone.utc).isoformat(), revision=revision, dirty=dirty,
                     build=lt.build_info(), python=platform.python_version(), torch=str(torch.__version__),
                     torch_cuda=torch.version.cuda, device=args.device, gpu=lt.cuda.get_device_name(args.device),
