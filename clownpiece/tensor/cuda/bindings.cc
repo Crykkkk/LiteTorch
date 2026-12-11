@@ -1,4 +1,5 @@
 #include "ops.h"
+#include "gemm_control.h"
 #include "runtime.h"
 #include "training.h"
 #include <climits>
@@ -44,6 +45,9 @@ Tensor* output_if(OptionalTensor& output, bool needed, const Tensor& like) {
 void bind_cuda(py::module_& m) {
     namespace gpu = at::cuda;
     using Release = py::call_guard<py::gil_scoped_release>;
+    m.def("cuda_set_matmul_backend", &gpu::set_matmul_backend);
+    m.def("cuda_start_gemm_trace", &gpu::start_gemm_trace);
+    m.def("cuda_finish_gemm_trace", &gpu::finish_gemm_trace, Release());
     m.def("cuda_device_count", &gpu::device_count, Release());
     m.def("cuda_device_name", [](const std::string& device) {
         return gpu::device_name(at::parse_device(device));
@@ -153,7 +157,7 @@ void bind_cuda(py::module_& m) {
         gpu::Event start(a.device()), end(a.device());
         std::vector<double> native, reference;
         auto sample = [&](bool use_blas, bool timed) {
-            auto fn = use_blas ? gpu::cublas_gemm : gpu::gemm;
+            auto fn = use_blas ? gpu::cublas_gemm : gpu::native_gemm;
             start.record();
             for (int i = 0; i < inner; ++i) fn(a, b, out);
             end.record();

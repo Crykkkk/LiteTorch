@@ -1,4 +1,6 @@
 """Single ordered compute stream per CUDA device. Event times are milliseconds."""
+from contextlib import contextmanager
+
 from clownpiece import Tensor, tensor_impl as _C
 
 
@@ -67,3 +69,31 @@ def cublas_matmul(a, b):
     if not a.is_cuda or not b.is_cuda:
         raise ValueError("cuBLAS requires CUDA tensors")
     return Tensor(_C.cublas_matmul(a._impl, b._impl), requires_grad=False)
+
+
+@contextmanager
+def matmul_backend(name):
+    """Select CUDA GEMMs on this host thread, including calls made during backward.
+
+    The default 'native' fuses Linear bias. 'native-split' and 'cublas' share
+    an unfused bias kernel. 'hybrid' uses cuBLAS except for mixed-precision
+    GEMMs with M, N or K not divisible by eight. Keep backward in scope.
+    """
+    _device(0)
+    previous = _C.cuda_set_matmul_backend(name)
+    try:
+        yield
+    finally:
+        _C.cuda_set_matmul_backend(previous)
+
+
+@contextmanager
+def gemm_trace():
+    """Collect (M, N, K, batches, bias, cuBLAS, elapsed_ms) rows for one diagnostic pass."""
+    _device(0)
+    rows = []
+    _C.cuda_start_gemm_trace()
+    try:
+        yield rows
+    finally:
+        rows.extend(_C.cuda_finish_gemm_trace())

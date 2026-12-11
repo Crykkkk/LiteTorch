@@ -1,4 +1,6 @@
 #include "common.cuh"
+#include "gemm_control.h"
+#include "runtime.h"
 #include "gemm_kernels.cuh"
 
 #include <cublas_v2.h>
@@ -317,14 +319,101 @@ void gemm_dispatch(const Tensor& a, const Tensor& b, const Tensor* bias, Tensor&
   }
 }
 
+enum class Backend { Native, Split, Blas, Hybrid };
+thread_local Backend backend = Backend::Native;
+
+struct Record {
+  Event begin, end;
+  std::array<double, 7> values;
+  explicit Record(Device device) : begin(device), end(device) {}
+};
+
+thread_local bool tracing = false;
+thread_local std::vector<Record> records;
+
+template<class T>
+__global__ void add_bias(T* output, const T* bias, unsigned cols, unsigned count) {
+  unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i < count) output[i] = from_float<T>(to_float(output[i]) + to_float(bias[i % cols]));
+}
+
+void selected_gemm(const Tensor& a, const Tensor& b, const Tensor* bias, Tensor& output) {
+  if (!output.numel()) return;
+  // Keep odd half-precision contractions on the native path. In particular
+  // the tied vocabulary can be odd in M, N or K depending on the pass.
+  const bool blas = backend == Backend::Blas ||
+      (backend == Backend::Hybrid && (a.type() == DType::Float32 ||
+       ((a.size(-2) | b.size(-1) | a.size(-1)) & 7) == 0));
+  if (tracing) {
+    auto& record = records.emplace_back(output.device());
+    auto p = gemm_problem(a, b, output.numel());
+    record.values = {double(p.m), double(p.n), double(p.k), double(p.batches),
+                     double(bias != nullptr), double(blas), 0.0};
+    record.begin.record();
+  }
+  if (backend == Backend::Native) {
+    gemm_dispatch<false>(a, b, bias, output);
+  } else {
+    // Both split modes round the product to the output dtype before
+    // adding bias. This isolates the GEMM change from epilogue fusion.
+    if (blas) gemm_dispatch<true>(a, b, nullptr, output);
+    else gemm_dispatch<false>(a, b, nullptr, output);
+    if (bias) {
+      auto run = [&](auto* dst) {
+        using T = std::remove_pointer_t<decltype(dst)>;
+        add_bias<<<blocks(output.numel(), 256), 256, 0, stream(output.device())>>>(
+            dst, ptr<T>(*bias), b.size(-1), output.numel());
+      };
+      if (a.type() == DType::Float32) run(ptr<float>(output));
+      else if (a.type() == DType::Float16) run(ptr<__half>(output));
+      else run(ptr<__nv_bfloat16>(output));
+      check_launch("GEMM split bias");
+    }
+  }
+  if (tracing) records.back().end.record();
+}
+
 }  // namespace
 
+std::string set_matmul_backend(const std::string& name) {
+  const char* previous = backend == Backend::Native ? "native" :
+                         backend == Backend::Split ? "native-split" :
+                         backend == Backend::Hybrid ? "hybrid" : "cublas";
+  if (name == "native") backend = Backend::Native;
+  else if (name == "native-split") backend = Backend::Split;
+  else if (name == "cublas") backend = Backend::Blas;
+  else if (name == "hybrid") backend = Backend::Hybrid;
+  else throw std::invalid_argument("Expected native, native-split, cublas or hybrid");
+  return previous;
+}
+
+void start_gemm_trace() {
+  if (tracing) throw std::logic_error("A GEMM trace is already active");
+  records.clear();
+  tracing = true;
+}
+
+std::vector<std::array<double, 7>> finish_gemm_trace() {
+  tracing = false;
+  std::vector<std::array<double, 7>> result;
+  for (auto& r : records) {
+    r.values.back() = r.begin.elapsed_time(r.end);
+    result.push_back(r.values);
+  }
+  records.clear();
+  return result;
+}
+
 void gemm(const Tensor& a, const Tensor& b, Tensor& output) {
-  gemm_dispatch<false>(a, b, nullptr, output);
+  selected_gemm(a, b, nullptr, output);
 }
 
 void gemm_bias(const Tensor& a, const Tensor& b, const Tensor& bias, Tensor& output) {
-  gemm_dispatch<false>(a, b, &bias, output);
+  selected_gemm(a, b, &bias, output);
+}
+
+void native_gemm(const Tensor& a, const Tensor& b, Tensor& output) {
+  gemm_dispatch<false>(a, b, nullptr, output);
 }
 
 void cublas_gemm(const Tensor& a, const Tensor& b, Tensor& output) {
