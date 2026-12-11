@@ -29,6 +29,7 @@ _GRADIENT_REL_L2_LIMITS = {"float32": 1e-3, "float16": 3e-2, "bfloat16": 2e-1}
 class _TorchAttention(nn.Module):
     def __init__(self, config):
         super().__init__()
+        self.use_sdpa = False
         self.heads = config.n_head
         self.qkv = nn.Linear(config.n_embd, 3 * config.n_embd)
         self.proj = nn.Linear(config.n_embd, config.n_embd)
@@ -38,6 +39,9 @@ class _TorchAttention(nn.Module):
         head_width = width // self.heads
         q, k, v = (a.view(batch, sequence, self.heads, head_width).transpose(1, 2)
                    for a in self.qkv(x).split(width, dim=-1))
+        if self.use_sdpa:
+            attention = F.scaled_dot_product_attention(q, k, v, is_causal=True)
+            return self.proj(attention.transpose(1, 2).reshape(batch, sequence, width))
         scores = torch.matmul(q, k.transpose(-1, -2)).float() / head_width ** 0.5
         weights = scores.masked_fill(future, -torch.inf).softmax(dim=-1)
         attention = torch.matmul(weights.to(v.dtype), v).transpose(1, 2)
@@ -127,7 +131,8 @@ def compare(actual, expected, *, atol, rtol, name, gradient=False):
 
 
 class TrainingPair:
-    def __init__(self, config, *, device, precision, seed, lr, batch_size, sequence_length):
+    def __init__(self, config, *, device, precision, seed, lr, batch_size, sequence_length,
+                 torch_attention="explicit", torch_sgd="single"):
         rng = np.random.default_rng(seed)
         data = rng.integers(config.vocab_size, size=(batch_size, sequence_length + 1))
         x, y = (np.ascontiguousarray(window, dtype=np.int64)
@@ -137,9 +142,12 @@ class TrainingPair:
         self.model = GPT(config, seed=seed, device=device)
         self.forward = self.model
         self.reference = TorchGPT(config).to(device)
+        for block in self.reference.blocks:
+            block.attn.use_sdpa = torch_attention == "sdpa"
         self.parameters = match_parameters(self.model, self.reference)
         self.candidate_optimizer = lt.optim.SGD(self.model.parameters(), lr=lr)
-        self.reference_optimizer = torch.optim.SGD(self.reference.parameters(), lr=lr, foreach=False)
+        self.reference_optimizer = torch.optim.SGD(
+            self.reference.parameters(), lr=lr, foreach=False, fused=torch_sgd == "fused")
         self.candidate_loss = lt.nn.CrossEntropyLoss()
         self.precision = precision
 
@@ -241,6 +249,9 @@ def measure(pair, device, warmup, repeats, tokens):
             peak = (lt.memory_stats(device)["peak_bytes"] if index == 0
                     else torch.cuda.max_memory_allocated(device))
             memory = dict(before_bytes=before, peak_bytes=peak, peak_delta_bytes=peak - before)
+            if cuda:
+                memory["peak_reserved_bytes"] = (lt.memory_stats(device)["peak_reserved_bytes"]
+                                                 if index == 0 else torch.cuda.max_memory_reserved(device))
         results[name] = dict(median_ms=seconds * 1000,
                              p90_ms=float(np.percentile(samples[index], 90)) * 1000,
                              samples_ms=[sample * 1000 for sample in samples[index]],
@@ -263,6 +274,9 @@ def main():
     parser.add_argument("--repeats", type=int, default=9)
     parser.add_argument("--seed", type=int, default=2026)
     parser.add_argument("--lr", type=float, default=0.01)
+    parser.add_argument("--torch-attention", choices=("explicit", "sdpa"), default="explicit",
+                        help="Use explicit PyTorch attention or its scaled_dot_product_attention dispatcher")
+    parser.add_argument("--torch-sgd", choices=("single", "fused"), default="single")
     parser.add_argument("--check-only", action="store_true")
     parser.add_argument("--replay", action="store_true", help="capture and replay the LiteTorch forward")
     parser.add_argument("--trace", type=Path, help="write a separate native backward trace for the first step")
@@ -311,10 +325,12 @@ def main():
                     torch=str(torch.__version__), build=build, seed=args.seed, lr=args.lr,
                     batch_size=args.batch_size, sequence_length=args.sequence_length,
                     warmup=args.warmup, repeats=args.repeats, optimizer="sgd",
+                    torch_attention=args.torch_attention, torch_sgd=args.torch_sgd,
                     torch_threads=torch.get_num_threads(),
                     native_autograd=lt.autograd.engine.native_enabled, replay=args.replay)
     pair = TrainingPair(config, device=device, precision=args.precision, seed=args.seed, lr=args.lr,
-                        batch_size=args.batch_size, sequence_length=args.sequence_length)
+                        batch_size=args.batch_size, sequence_length=args.sequence_length,
+                        torch_attention=args.torch_attention, torch_sgd=args.torch_sgd)
     print(json.dumps(metadata), flush=True)
     if args.replay:
         pair.forward = lt.compile(pair.model)

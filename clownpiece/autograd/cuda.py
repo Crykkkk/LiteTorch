@@ -91,3 +91,44 @@ class MSELoss(_CudaFunction):
     def backward(ctx, grad):
         dx, dt = cp.cuda_mse_backward(ctx.x, ctx.target, grad._impl, ctx.mean, *ctx.needs)
         return _wrap(dx), _wrap(dt)
+
+
+class CrossEntropy(_CudaFunction):
+    @staticmethod
+    def forward(ctx, logits, target):
+        x = logits._impl.contiguous()
+        losses, ids, stats = cp.cuda_cross_entropy(x, target)
+        if ctx is not None:
+            ctx.x, ctx.ids, ctx.stats = x, ids, stats
+            ctx.watch(x)
+        return _wrap(losses)
+
+    @staticmethod
+    def backward(ctx, grad):
+        return _wrap(cp.cuda_cross_entropy_backward(ctx.x, ctx.ids, ctx.stats, grad._impl))
+
+
+class AttentionSoftmax(_CudaFunction):
+    @staticmethod
+    def forward(ctx, scores, mask, scale):
+        x, bias = scores._impl.contiguous(), mask.contiguous()
+        weights, stats = cp.cuda_attention_softmax(x, bias, scale, None, None)
+        if ctx is not None:
+            ctx.x, ctx.bias, ctx.stats, ctx.scale = x, bias, stats, scale
+            ctx.watch(x, bias)
+        return _wrap(weights)
+
+    @staticmethod
+    def backward(ctx, grad):
+        dx, _ = cp.cuda_attention_softmax(
+            ctx.x, ctx.bias, ctx.scale, grad._impl.contiguous(), ctx.stats)
+        return _wrap(dx)
+
+
+def attention_softmax(scores, mask, scale):
+    from clownpiece.tensor import _graph_capture
+
+    trace = _graph_capture.get()
+    if trace is not None:
+        return trace.call("attention_softmax", attention_softmax, (scores, mask, scale), {})
+    return AttentionSoftmax.dispatch(scores, mask._impl, scale)

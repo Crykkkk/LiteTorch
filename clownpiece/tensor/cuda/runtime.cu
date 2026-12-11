@@ -1,6 +1,7 @@
 #include "common.cuh"
 #include "runtime.h"
 
+#include <algorithm>
 #include <array>
 #include <cstring>
 #include <map>
@@ -63,8 +64,19 @@ struct Pool {
         props.allocType = cudaMemAllocationTypePinned;
         props.location.type = cudaMemLocationTypeDevice;
         props.location.id = d.index();
+        // The driver otherwise returns unused pages at every synchronization,
+        // including loss reads and timed benchmark boundaries. Retain only the
+        // working set actually requested, with an explicit trim in empty_cache().
+        cudaDeviceProp properties{};
+        check(cudaGetDeviceProperties(&properties, d.index()), "query CUDA pool budget");
+        uint64_t threshold = std::min<uint64_t>(properties.totalGlobalMem / 4, 5ull << 30);
         check(cudaMemPoolCreate(&native, &props), "create LiteTorch CUDA memory pool");
-        auto status = cudaStreamCreateWithFlags(&queue, cudaStreamNonBlocking);
+        auto status = cudaMemPoolSetAttribute(native, cudaMemPoolAttrReleaseThreshold, &threshold);
+        if (status != cudaSuccess) {
+            cudaMemPoolDestroy(native);
+            check(status, "configure CUDA pool retention");
+        }
+        status = cudaStreamCreateWithFlags(&queue, cudaStreamNonBlocking);
         if (status != cudaSuccess) {
             cudaMemPoolDestroy(native);
             check(status, "create LiteTorch stream");
@@ -151,6 +163,10 @@ class CudaAllocator final : public Allocator {
 
     void reset_peak() override {
         std::lock_guard guard(pool->lock);
+        activate(pool->device);
+        uint64_t zero = 0;
+        check(cudaMemPoolSetAttribute(pool->native, cudaMemPoolAttrReservedMemHigh, &zero),
+              "reset CUDA pool high water mark");
         pool->counters.peak_bytes = pool->counters.active_bytes;
     }
 
@@ -237,6 +253,18 @@ __global__ void normals(T* dst, int n, uint64_t seed, uint64_t first) {
 }  // namespace
 
 Allocator& allocator_for(Device device) { return context(device); }
+
+std::pair<uint64_t, uint64_t> pool_reservation(Device device) {
+    activate(device);
+    auto& pool = *context(device).pool;
+    std::lock_guard guard(pool.lock);
+    uint64_t reserved, high;
+    check(cudaMemPoolGetAttribute(pool.native, cudaMemPoolAttrReservedMemCurrent, &reserved),
+          "query reserved CUDA pool bytes");
+    check(cudaMemPoolGetAttribute(pool.native, cudaMemPoolAttrReservedMemHigh, &high),
+          "query peak reserved CUDA pool bytes");
+    return {reserved, high};
+}
 
 cudaStream_t stream(Device device) {
     activate(device);

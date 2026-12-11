@@ -241,20 +241,35 @@ class Trainer:
                 parameters = [p for p in self._parameters.values() if p.grad is not None]
                 if not parameters:
                     raise RuntimeError("Training produced no gradients")
-                squared = []
-                for parameter in parameters:
-                    if scale != 1:
-                        parameter.grad = parameter.grad * (1 / scale)
-                    squared.append(parameter.grad.pow(2).sum())
-                norm = lt.stack(squared).sum().sqrt()
+                fused = self.device.startswith("cuda:") and all(
+                    p.grad.dtype == lt.float32 for p in parameters
+                )
+                if fused:
+                    from clownpiece import tensor_impl as cp
+                    for p in parameters:
+                        if not p.grad.is_contiguous():
+                            p.grad = p.grad.contiguous()
+                    squared_norm = cp.cuda_squared_norm([p.grad._impl for p in parameters], 1 / scale)
+                    norm = lt.Tensor(squared_norm, requires_grad=False).sqrt()
+                else:
+                    squared = []
+                    for parameter in parameters:
+                        if scale != 1:
+                            parameter.grad = parameter.grad * (1 / scale)
+                        squared.append(parameter.grad.pow(2).sum())
+                    norm = lt.stack(squared).sum().sqrt()
                 mean_loss, grad_norm = map(float, lt.stack([mean, norm]).numpy())
                 finite = math.isfinite(mean_loss) and math.isfinite(grad_norm)
                 if finite:
                     clip = self.config.grad_clip
-                    if 0 < clip < grad_norm:
-                        for parameter in parameters:
-                            parameter.grad = parameter.grad * (clip / grad_norm)
-                    self._optimizer.step()
+                    factor = clip / grad_norm if 0 < clip < grad_norm else 1.0
+                    if fused:
+                        self._optimizer.step(grad_scale=factor / scale)
+                    else:
+                        if factor != 1:
+                            for parameter in parameters:
+                                parameter.grad = parameter.grad * factor
+                        self._optimizer.step()
                 elif self.config.dtype != lt.float16:
                     raise FloatingPointError("Training produced non-finite loss or gradients")
                 self._update_scale(finite)

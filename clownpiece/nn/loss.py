@@ -51,6 +51,14 @@ class CrossEntropyLoss(Module):
       raise ValueError("target shape must match logits without the class dimension")
 
     flat_logits = logits.reshape([sample_count, num_classes])
+    if (sample_count and logits.is_cuda and target.device == logits.device
+        and logits.dtype in ("float32", "float16", "bfloat16")):
+      from clownpiece.autograd.cuda import CrossEntropy
+      try:
+        losses = CrossEntropy.dispatch(flat_logits, target._impl)
+      except IndexError as error:
+        raise ValueError("target contains an invalid class index") from error
+      return _reduce(losses, self.reduction)
     if logits.dtype in ("float16", "bfloat16"):
       flat_logits = flat_logits.to(dtype="float32")
     # The log normalizer and the selected logit shift by the same amount.

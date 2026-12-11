@@ -51,7 +51,7 @@ class GELU(Module):
 def _gelu(x):
   from clownpiece.autograd import engine, is_grad_enabled
   from clownpiece import tensor_impl as cp
-  if engine.native_enabled and not x.is_cuda and x.dtype == "float32":
+  if engine.native_enabled and (x.dtype == "float32" or (x.is_cuda and x.dtype in ("float16", "bfloat16"))):
     if is_grad_enabled() and x.requires_grad:
       return engine.apply("GELU", (x,))
     return Tensor(cp.gelu(x._impl), requires_grad=False)

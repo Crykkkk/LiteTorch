@@ -1,4 +1,8 @@
 #include "common.cuh"
+#include "training.h"
+#include <algorithm>
+#include <climits>
+#include <math_constants.h>
 
 namespace at::cuda {
 namespace {
@@ -214,6 +218,246 @@ void patches(const Tensor& input, Tensor& output, int kh, int kw, int top, int l
             ptr<T>(input), ptr<T>(output), output.numel(), layout);
     });
     check_launch("image patches");
+}
+
+namespace {
+
+template<class T, bool backward>
+__global__ void gelu_kernel(const T* x, const T* dy, T* out, unsigned n) {
+    unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    float v = float(x[i]);
+    float v2 = v * v;
+    float t = tanhf(0.79788456f * v * fmaf(0.044715f, v2, 1.f));
+    if constexpr (backward) {
+        float slope = 0.79788456f * fmaf(3.f * 0.044715f, v2, 1.f);
+        out[i] = T(0.5f * float(dy[i]) * (1.f + t + v * fmaf(-t, t, 1.f) * slope));
+    } else {
+        out[i] = T(0.5f * v * (1.f + t));
+    }
+}
+
+__device__ float block_max(float maximum) {
+    __shared__ float partial[threads / 32];
+    __shared__ float peak;
+    #pragma unroll
+    for (int d = 16; d; d >>= 1)
+        maximum = fmaxf(maximum, __shfl_down_sync(0xffffffff, maximum, d));
+    if (threadIdx.x % 32 == 0) partial[threadIdx.x / 32] = maximum;
+    __syncthreads();
+    if (threadIdx.x < 32) {
+        maximum = threadIdx.x < threads / 32 ? partial[threadIdx.x] : -CUDART_INF_F;
+        #pragma unroll
+        for (int d = threads / 64; d; d >>= 1)
+            maximum = fmaxf(maximum, __shfl_down_sync(0xffffffff, maximum, d));
+        if (threadIdx.x == 0) peak = maximum;
+    }
+    __syncthreads();
+    return peak;
+}
+
+// One CTA per attention row. Keep logits in registers through normalization.
+// The backward pass reconstructs FP32 probabilities from two scalars per row,
+// so no dense FP32 probability matrix needs to survive the forward pass.
+template<class T, bool Backward, int Items>
+__global__ void attention_row(const T* x, const float* mask, const T* dy, T* out,
+                              float* stats, unsigned width, float scale) {
+    unsigned row = blockIdx.x;
+    unsigned start = row * width;
+    unsigned mask_start = (row % width) * width;
+    float v[Items], g[Items];
+    float maximum = -CUDART_INF_F;
+    #pragma unroll
+    for (unsigned j = 0; j < Items; ++j) {
+        unsigned i = j * threads + threadIdx.x;
+        v[j] = i < width ? fmaf(float(x[start + i]), scale, mask[mask_start + i]) : -CUDART_INF_F;
+        if constexpr (Backward) g[j] = i < width ? float(dy[start + i]) : 0.f;
+        else maximum = fmaxf(maximum, v[j]);
+    }
+    if constexpr (Backward) maximum = stats[2 * row];
+    else maximum = block_max(maximum);
+    float sum = 0;
+    float inv = 0;
+    if constexpr (Backward) inv = stats[2 * row + 1];
+    #pragma unroll
+    for (unsigned j = 0; j < Items; ++j) {
+        v[j] = expf(v[j] - maximum);
+        if constexpr (Backward) {
+            v[j] *= inv;
+            sum = fmaf(g[j], v[j], sum);
+        } else {
+            sum += v[j];
+        }
+    }
+    __shared__ float reduced;
+    float total = block_sum(sum);
+    if (threadIdx.x == 0) {
+        if constexpr (Backward) reduced = total;
+        else {
+            reduced = 1.f / total;
+            stats[2 * row] = maximum;
+            stats[2 * row + 1] = reduced;
+        }
+    }
+    __syncthreads();
+    #pragma unroll
+    for (unsigned j = 0; j < Items; ++j) {
+        unsigned i = j * threads + threadIdx.x;
+        if (i < width) {
+            if constexpr (Backward) out[start + i] = T((g[j] - reduced) * v[j] * scale);
+            else out[start + i] = T(v[j] * reduced);
+        }
+    }
+}
+
+template<class T, bool Backward>
+void launch_attention(const Tensor& x, const Tensor& mask, float scale, const Tensor* dy,
+                      const Tensor& stats, Tensor& out) {
+    auto queue = stream(x.device());
+    int width = x.size(-1);
+    auto run = [&](auto items) {
+        attention_row<T, Backward, decltype(items)::value><<<x.numel() / width, threads, 0, queue>>>(
+            ptr<T>(x), ptr<float>(mask), dy ? ptr<T>(*dy) : nullptr, ptr<T>(out),
+            ptr<float>(stats), width, scale);
+    };
+    if (width <= threads) run(std::integral_constant<int, 1>{});
+    else run(std::integral_constant<int, 4>{});
+    check_launch("scaled masked softmax");
+}
+
+// Each CTA owns a row. Keep the maximum separate from log(sum) so a large
+// common shift cannot consume the mantissa of the log normalizer.
+template<class T>
+__global__ void ce_forward(const T* x, const int* ids, float* losses, float2* stats, unsigned cols) {
+    unsigned row = blockIdx.x;
+    x += row * cols;
+    float maximum = -CUDART_INF_F;
+    for (unsigned i = threadIdx.x; i < cols; i += threads)
+        maximum = fmaxf(maximum, float(x[i]));
+    float peak = block_max(maximum);
+    float sum = 0;
+    for (unsigned i = threadIdx.x; i < cols; i += threads)
+        sum += expf(float(x[i]) - peak);
+    sum = block_sum(sum);
+    if (threadIdx.x == 0) {
+        losses[row] = logf(sum) - (float(x[ids[row]]) - peak);
+        stats[row] = make_float2(peak, 1.f / sum);
+    }
+}
+
+template<class T>
+__global__ void ce_backward(const T* x, const int* ids, const float2* stats, const float* grad,
+                            T* dx, unsigned cols, unsigned pitch) {
+    unsigned row = blockIdx.x;
+    float2 s = stats[row];
+    unsigned id = ids[row];
+    float g = grad[row];
+    for (unsigned i = threadIdx.x; i < cols; i += threads) {
+        float p = expf(float(x[row * cols + i]) - s.x) * s.y;
+        dx[row * pitch + i] = T(g * (p - float(i == id)));
+    }
+}
+
+__global__ void norm_partials(const float* x, float* out, unsigned n, float scale) {
+    unsigned i = blockIdx.x * threads + threadIdx.x;
+    float sum = 0;
+    for (; i < n; i += gridDim.x * threads) {
+        float v = x[i] * scale;
+        sum = fmaf(v, v, sum);
+    }
+    sum = block_sum(sum);
+    if (!threadIdx.x) out[blockIdx.x] = sum;
+}
+
+__global__ void adamw_kernel(float* p, const float* g, float* m, float* v,
+                             unsigned n, AdamWOptions opt) {
+    unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    float grad = g[i] * opt.grad_scale;
+    float mean = fmaf(opt.beta1, m[i], opt.alpha1 * grad);
+    float variance = fmaf(opt.beta2, v[i], opt.alpha2 * (grad * grad));
+    m[i] = mean;
+    v[i] = variance;
+    float update = (mean / opt.correction1) / (sqrtf(variance / opt.correction2) + opt.eps);
+    p[i] = fmaf(-opt.lr, update, opt.decay * p[i]);
+}
+
+}  // namespace
+
+void gelu(const Tensor& x, const Tensor* dy, Tensor& out) {
+    if (!x.numel()) return;
+    auto queue = stream(x.device());
+    unsigned blocks = (unsigned(x.numel()) + threads - 1) / threads;
+    floating_type(x.type(), [&](auto* tag) {
+        using T = std::remove_pointer_t<decltype(tag)>;
+        if (dy) gelu_kernel<T, true><<<blocks, threads, 0, queue>>>(
+            ptr<T>(x), ptr<T>(*dy), ptr<T>(out), x.numel());
+        else gelu_kernel<T, false><<<blocks, threads, 0, queue>>>(
+            ptr<T>(x), nullptr, ptr<T>(out), x.numel());
+    });
+    check_launch("GELU");
+}
+
+void attention_softmax(const Tensor& x, const Tensor& mask, float scale, const Tensor* dy,
+                       const Tensor& stats, Tensor& out) {
+    floating_type(x.type(), [&](auto* tag) {
+        using T = std::remove_pointer_t<decltype(tag)>;
+        if (dy) launch_attention<T, true>(x, mask, scale, dy, stats, out);
+        else launch_attention<T, false>(x, mask, scale, nullptr, stats, out);
+    });
+}
+
+void cross_entropy(const Tensor& x, const Tensor& ids, Tensor& losses, Tensor& stats) {
+    auto queue = stream(x.device());
+    floating_type(x.type(), [&](auto* tag) {
+        using T = std::remove_pointer_t<decltype(tag)>;
+        ce_forward<<<x.size(0), threads, 0, queue>>>(ptr<T>(x), ptr<int>(ids),
+            ptr<float>(losses), reinterpret_cast<float2*>(ptr<float>(stats)), x.size(1));
+    });
+    check_launch("cross entropy");
+}
+
+void cross_entropy_backward(const Tensor& x, const Tensor& ids, const Tensor& stats,
+                            const Tensor& grad, Tensor& dx) {
+    auto queue = stream(x.device());
+    floating_type(x.type(), [&](auto* tag) {
+        using T = std::remove_pointer_t<decltype(tag)>;
+        ce_backward<<<x.size(0), threads, 0, queue>>>(ptr<T>(x), ptr<int>(ids),
+            reinterpret_cast<const float2*>(ptr<float>(stats)), ptr<float>(grad), ptr<T>(dx),
+            x.size(1), dx.get_stride()[0]);
+    });
+    check_launch("cross entropy backward");
+}
+
+Tensor squared_norm(const std::vector<Tensor>& gradients, float scale) {
+    auto device = gradients.front().device();
+    auto queue = stream(device);
+    auto blocks = [](const Tensor& x) { return std::min(1024, int((unsigned(x.numel()) + 1023) / 1024)); };
+    int64_t count = 0;
+    for (const Tensor& x : gradients) count += blocks(x);
+    if (count > INT_MAX) throw std::overflow_error("Too many gradient partials");
+    Tensor partials({int(count)}, DType::Float32, device);
+    Tensor total({}, DType::Float32, device);
+    int offset = 0;
+    for (const Tensor& x : gradients) {
+        if (!x.numel()) continue;
+        norm_partials<<<blocks(x), threads, 0, queue>>>(ptr<float>(x),
+            ptr<float>(partials) + offset, x.numel(), scale);
+        offset += blocks(x);
+    }
+    loss_reduce<float, false><<<1, threads, 0, queue>>>(ptr<float>(partials), nullptr,
+                                                       offset, 1.f, ptr<float>(total));
+    check_launch("global squared gradient norm");
+    return total;
+}
+
+void adamw(const Tensor& p, const Tensor& g, const Tensor& m, const Tensor& v, AdamWOptions options) {
+    if (!p.numel()) return;
+    auto queue = stream(p.device());
+    unsigned blocks = (unsigned(p.numel()) + threads - 1) / threads;
+    adamw_kernel<<<blocks, threads, 0, queue>>>(ptr<float>(p), ptr<float>(g), ptr<float>(m),
+                                              ptr<float>(v), p.numel(), options);
+    check_launch("AdamW");
 }
 
 }  // namespace at::cuda

@@ -1,5 +1,8 @@
 #include "ops.h"
 #include "runtime.h"
+#include "training.h"
+#include <climits>
+#include <cmath>
 #include <pybind11/pybind11.h>
 #include <pybind11/stl.h>
 #include <optional>
@@ -56,6 +59,88 @@ void bind_cuda(py::module_& m) {
         .def("record", &gpu::Event::record)
         .def("synchronize", &gpu::Event::synchronize, Release())
         .def("elapsed_time", &gpu::Event::elapsed_time, Release());
+
+    m.def("cuda_attention_softmax", [](const Tensor& x, const Tensor& mask, float scale,
+                                       OptionalTensor dy, OptionalTensor stats) {
+        require(x.device().is_cuda() && x.dim() == 4 && x.numel() && x.is_contiguous()
+                && !at::is_integer(x.type()) && x.size(-2) == x.size(-1) && x.size(-1) <= 1024
+                && mask.device() == x.device() && mask.type() == DType::Float32
+                && mask.dim() == 2 && mask.size(0) == x.size(-1) && mask.size(1) == x.size(-1)
+                && mask.is_contiguous() && bool(dy) == bool(stats), "Invalid attention softmax inputs");
+        int rows = x.numel() / x.size(-1);
+        if (dy) {
+            compatible(x, *dy);
+            require(dy->is_contiguous() && stats->device() == x.device()
+                    && stats->type() == DType::Float32 && stats->is_contiguous()
+                    && stats->numel() == 2LL * rows, "Invalid attention softmax gradients");
+        } else {
+            stats.emplace(at::shape_t{rows, 2}, DType::Float32, x.device());
+        }
+        auto out = x.empty_like();
+        gpu::attention_softmax(x, mask, scale, dy ? &*dy : nullptr, *stats, out);
+        return std::make_pair(out, *stats);
+    }, Release());
+    m.def("cuda_cross_entropy", [](const Tensor& x, const Tensor& target) {
+        require(x.device().is_cuda() && x.dim() == 2 && x.numel() > 0 && x.is_contiguous()
+                && !at::is_integer(x.type()) && target.device() == x.device()
+                && target.numel() == x.size(0), "Invalid cross entropy inputs");
+        Tensor ids({x.size(0)}, DType::Int32, x.device());
+        gpu::prepare_indices(target, x.size(1), ids);
+        Tensor loss({x.size(0)}, DType::Float32, x.device());
+        Tensor stats({x.size(0), 2}, DType::Float32, x.device());
+        gpu::cross_entropy(x, ids, loss, stats);
+        return std::make_tuple(loss, ids, stats);
+    }, Release());
+    m.def("cuda_cross_entropy_backward", [](const Tensor& x, const Tensor& ids,
+                                            const Tensor& stats, const Tensor& grad) {
+        require(x.device().is_cuda() && x.dim() == 2 && x.numel() > 0 && x.is_contiguous()
+                && !at::is_integer(x.type()), "Invalid cross entropy logits");
+        int rows = x.size(0), cols = x.size(1);
+        require(ids.device() == x.device() && ids.type() == DType::Int32 && ids.is_contiguous()
+                && ids.numel() == rows && stats.device() == x.device() && stats.is_contiguous()
+                && stats.type() == DType::Float32 && stats.numel() == 2LL * rows
+                && stats.get_offset() % 2 == 0 && grad.device() == x.device()
+                && grad.type() == DType::Float32 && grad.numel() == rows,
+                "Invalid cross entropy backward inputs");
+        // A view with an aligned physical row pitch lets both projection gradients
+        // use 128-bit loads, even when the vocabulary ends in a partial tile.
+        int64_t pitch = (int64_t(cols) + 63) & ~int64_t(63);
+        if (cols < 1024 || x.type() == DType::Float32 || pitch * rows > INT_MAX) pitch = cols;
+        Tensor buffer({rows, int(pitch)}, x.type(), x.device());
+        auto dx = pitch == cols ? buffer : buffer.narrow(1, 0, cols);
+        gpu::cross_entropy_backward(x, ids, stats, grad.contiguous(), dx);
+        return dx;
+    }, Release());
+
+    m.def("cuda_squared_norm", [](const std::vector<Tensor>& grads, float scale) {
+        require(!grads.empty(), "Expected at least one gradient");
+        for (const auto& x : grads) {
+            require(x.device().is_cuda() && x.device() == grads.front().device()
+                    && x.type() == DType::Float32 && x.is_contiguous(),
+                    "Expected contiguous FP32 gradients on the same GPU");
+        }
+        return gpu::squared_norm(grads, scale);
+    }, Release());
+    m.def("cuda_adamw_", [](const Tensor& p, const Tensor& g, const Tensor& m, const Tensor& v,
+                            double lr, double beta1, double beta2, double eps, double decay,
+                            int64_t step, float grad_scale) {
+        require(step > 0 && p.type() == DType::Float32 && p.is_contiguous(),
+                "Expected a contiguous FP32 parameter and a positive step");
+        for (const Tensor* t : {&g, &m, &v}) {
+            compatible(p, *t);
+            require(t->is_contiguous(), "AdamW requires contiguous FP32 gradients and moments");
+        }
+        if (!p.numel()) return;
+        const Tensor* inputs[] = {&p, &m, &v, &g};
+        for (int i = 0; i < 3; ++i)
+            for (int j = i + 1; j < 4; ++j)
+                require(!inputs[i]->get_storage().shares(inputs[j]->get_storage()),
+                        "AdamW parameters, gradients and moments must not alias");
+        gpu::adamw(p, g, m, v, {float(beta1), float(beta2), float(1 - beta1), float(1 - beta2),
+                   float(1 - std::pow(beta1, step)), float(1 - std::pow(beta2, step)),
+                   float(eps), float(lr), float(1 - lr * decay), grad_scale});
+        for (const Tensor* t : {&p, &m, &v}) t->get_storage().mark_written();
+    }, Release());
 
     m.def("cublas_matmul", &at::cublas_matmul, Release());
     // Keep input layout, precision, destination and stream identical for

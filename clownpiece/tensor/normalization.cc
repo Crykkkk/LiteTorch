@@ -2,6 +2,7 @@
 #include "cpu.h"
 #ifdef LT_WITH_CUDA
 #include "cuda/ops.h"
+#include "cuda/training.h"
 #endif
 #include <cmath>
 
@@ -134,6 +135,15 @@ Grads layer_norm_backward(const Rule& rule, const Tensor& grad) {
 }
 
 Tensor gelu(const Tensor& input, Rule* rule) {
+#ifdef LT_WITH_CUDA
+    if (input.device().is_cuda()) {
+        auto x = input.contiguous();
+        auto out = x.empty_like();
+        cuda::gelu(x, nullptr, out);
+        if (rule) rule->saved.emplace_back(x);
+        return out;
+    }
+#endif
     if (input.device().is_cuda() || input.type() != DType::Float32)
         throw std::invalid_argument("Expected FP32 CPU input");
     Tensor x = input.contiguous();
@@ -156,6 +166,12 @@ Tensor gelu(const Tensor& input, Rule* rule) {
 Tensor gelu_backward(const Tensor& x, const Tensor& t, const Tensor& grad) {
     Tensor dy = grad.contiguous();
     Tensor dx = x.empty_like();
+#ifdef LT_WITH_CUDA
+    if (x.device().is_cuda()) {
+        cuda::gelu(x, &dy, dx);
+        return dx;
+    }
+#endif
     const float* src = x.data();
     const float* g = dy.data();
     const float* tanh = t.data();

@@ -91,9 +91,14 @@ class _CausalAttention(nn.Module):
         batch, sequence, width = hidden.shape
         qkv = self.qkv(hidden).reshape([batch, sequence, 3, self.n_head, self.head_dim])
         query, key, value = (part.squeeze(2).transpose(1, 2) for part in qkv.chunk(3, 2))
-        scores = (query @ key.transpose(-2, -1)).to(dtype=lt.float32)
-        weights = (scores * self.scale + mask).softmax(-1)
-        weights = _dropout(weights, dropout, rng).to(dtype=value.dtype)
+        scores = query @ key.transpose(-2, -1)
+        if (scores.is_cuda and sequence <= 1024 and not dropout
+                and mask.dtype == lt.float32 and not mask.requires_grad):
+            from clownpiece.autograd.cuda import attention_softmax
+            weights = attention_softmax(scores, mask, self.scale)
+        else:
+            weights = (scores.to(dtype=lt.float32) * self.scale + mask).softmax(-1)
+            weights = _dropout(weights, dropout, rng).to(dtype=value.dtype)
         context = (weights @ value).transpose(1, 2).reshape([batch, sequence, width])
         return self.proj(context)
 

@@ -81,6 +81,23 @@ void launch_tile(const T* a, const T* b, const T* bias, T* out, const Problem& p
   if constexpr (std::is_same_v<T, float>) {
     simt_gemm<M, N, AColumns, BColumns><<<grid.shape, block_threads, 0, active>>>(a, b, bias, out, p, grid.flat);
   } else {
+    // Hoist alignment and tail tests out of the K loop. Batch strides
+    // must preserve both base alignments, including broadcasted axes.
+    if constexpr (M == 64 && N >= 64) {
+      auto aligned = [](const T* base, MatrixStrides s, bool columns) {
+        return (reinterpret_cast<uintptr_t>(base) & 15u) == 0 &&
+               (columns ? s.row : s.col) == 1 && (columns ? s.col : s.row) % 8 == 0;
+      };
+      bool full = p.m % M == 0 && p.n % N == 0 && p.k % 32 == 0 &&
+                  aligned(a, p.a, AColumns) && aligned(b, p.b, BColumns);
+      for (int i = 0; full && i < p.axes; ++i)
+        full = p.batch[i].left % 8 == 0 && p.batch[i].right % 8 == 0;
+      if (full) {
+        tensor_gemm<T, M, N, AColumns, BColumns, true>
+            <<<grid.shape, block_threads, 0, active>>>(a, b, bias, out, p, grid.flat);
+        return;
+      }
+    }
     tensor_gemm<T, M, N, AColumns, BColumns><<<grid.shape, block_threads, 0, active>>>(a, b, bias, out, p, grid.flat);
   }
 }

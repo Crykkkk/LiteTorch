@@ -1,6 +1,7 @@
 #pragma once
 
 #include "../runtime.h"
+#include <utility>
 
 namespace at {
 class Tensor;
@@ -8,6 +9,7 @@ class Tensor;
 namespace cuda {
 
 Allocator& allocator_for(Device device);
+std::pair<uint64_t, uint64_t> pool_reservation(Device device);
 int device_count();
 std::string device_name(Device device);
 void synchronize(Device device);

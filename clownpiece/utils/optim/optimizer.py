@@ -358,6 +358,33 @@ class AdamW(Adam):
       decoupled_weight_decay=True,
     )
 
+  def step(self, *, grad_scale=1.0):
+    """Fold scalar unscaling and clipping into the FP32 CUDA moment update."""
+    from clownpiece import tensor_impl as cp
+
+    with no_grad():
+      for group in self.param_groups:
+        for p in group["params"]:
+          g = p.grad
+          if g is None:
+            continue
+          if (type(self) is not AdamW or not group["decoupled_weight_decay"]
+              or not p.is_cuda or p.dtype != "float32" or g.dtype != "float32"
+              or not p.is_contiguous()):
+            if grad_scale != 1:
+              g = g * grad_scale
+            self.apply_update(p, self.compute_update(p, g, group), group)
+            continue
+          state = self.state.setdefault(p.param_id, {})
+          if "exp_avg" not in state:
+            state.update(step=0, exp_avg=zeros_like(p), exp_avg_sq=zeros_like(p))
+          step = state["step"] + 1
+          cp.cuda_adamw_(
+            p._impl, g._impl.contiguous(), state["exp_avg"]._impl, state["exp_avg_sq"]._impl,
+            group["lr"], *group["betas"], group["eps"], group["weight_decay"], step, grad_scale,
+          )
+          state["step"] = step
+
 
 class Muon(Optimizer):
   def __init__(

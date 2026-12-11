@@ -112,6 +112,14 @@ PYBIND11_MODULE(tensor_impl, m) {
         result["cached_bytes"] = s.cached_bytes;
         result["allocations"] = s.allocations;
         result["reuses"] = s.reuses;
+#ifdef LT_WITH_CUDA
+        auto d = at::parse_device(device);
+        if (d.is_cuda()) {
+            auto [reserved, high] = at::cuda::pool_reservation(d);
+            result["reserved_bytes"] = reserved;
+            result["peak_reserved_bytes"] = high;
+        }
+#endif
         return result;
     }, py::arg("device") = "cpu");
     m.def("reset_peak_memory_stats", [](const std::string& device) {

@@ -284,7 +284,7 @@ __device__ __forceinline__ void async_wait() {
 // Preserve each operand's row-major or column-major orientation in shared
 // memory. Aligned 16-byte groups use direct async copies, including full
 // groups in an edge tile. Scalar gathers cover misalignment and all tails.
-template <bool Columns, int Rows, int Cols, typename T>
+template <bool Columns, int Rows, int Cols, bool Full, typename T>
 __device__ __forceinline__ void wmma_panel(T* panel, const T* input, MatrixStrides strides,
                                          int row0, int col0, int rows, int cols) {
   constexpr int major_size = Columns ? Cols : Rows;
@@ -308,7 +308,7 @@ __device__ __forceinline__ void wmma_panel(T* panel, const T* input, MatrixStrid
     const bool valid_major = major0 + major < major_limit;
     const int64_t base = int64_t{major0 + major} * major_stride;
     T* destination = panel + major * pitch + minor;
-    if (vectorized && valid_major && minor_limit - mi >= width) {
+    if (Full || (vectorized && valid_major && minor_limit - mi >= width)) {
       async_copy_16(destination, input + base + mi);
     } else {
       #pragma unroll
@@ -330,7 +330,7 @@ struct alignas(16) ResultPack {
   T values[8];
 };
 
-template <typename T, int M, int N, bool AColumns, bool BColumns>
+template <typename T, int M, int N, bool AColumns, bool BColumns, bool Full = false>
 __global__ __launch_bounds__(block_threads) void tensor_gemm(const T* a, const T* b, const T* bias, T* out,
                                                             const __grid_constant__ Problem p, FlatGrid grid) {
   namespace wmma = nvcuda::wmma;
@@ -365,8 +365,8 @@ __global__ __launch_bounds__(block_threads) void tensor_gemm(const T* a, const T
   const int row = (warp / 2) * warp_rows;
   const int col = (warp % 2) * warp_cols;
 
-  wmma_panel<AColumns, M, depth>(input, a, p.a, tile.row, 0, p.m, p.k);
-  wmma_panel<BColumns, depth, N>(input + a_elements, b, p.b, 0, tile.col, p.k, p.n);
+  wmma_panel<AColumns, M, depth, Full>(input, a, p.a, tile.row, 0, p.m, p.k);
+  wmma_panel<BColumns, depth, N, Full>(input + a_elements, b, p.b, 0, tile.col, p.k, p.n);
   async_commit();
   async_wait();
   __syncthreads();
@@ -376,8 +376,8 @@ __global__ __launch_bounds__(block_threads) void tensor_gemm(const T* a, const T
     const int next_stage = 1 - stage;
     if (has_next) {
       T* next = input + next_stage * (a_elements + b_elements);
-      wmma_panel<AColumns, M, depth>(next, a, p.a, tile.row, k0 + depth, p.m, p.k);
-      wmma_panel<BColumns, depth, N>(next + a_elements, b, p.b, k0 + depth, tile.col, p.k, p.n);
+      wmma_panel<AColumns, M, depth, Full>(next, a, p.a, tile.row, k0 + depth, p.m, p.k);
+      wmma_panel<BColumns, depth, N, Full>(next + a_elements, b, p.b, k0 + depth, tile.col, p.k, p.n);
       async_commit();
     }
     const T* left = input + stage * (a_elements + b_elements);
@@ -427,7 +427,7 @@ __global__ __launch_bounds__(block_threads) void tensor_gemm(const T* a, const T
       const int i = j * elements;
       const int r = tile.row + i / N;
       const int c = tile.col + i % N;
-      if (r >= p.m || c >= p.n) continue;
+      if (!Full && (r >= p.m || c >= p.n)) continue;
       ResultPack<T> converted, add;
       if (bias) add = *reinterpret_cast<const ResultPack<T>*>(bias + c);
       const auto* src = reinterpret_cast<const float4*>(result + i);
