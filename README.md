@@ -1,3 +1,35 @@
+# LiteTorch
+
+LiteTorch extends the ClownpieceTorch course framework with a C++17 CPU tensor runtime, Python autograd, native FP32 kernels and reproducible comparisons against PyTorch eager. The original course snapshot is tagged `course-final`. See the [roadmap](docs/ROADMAP.md) and [CPU results](docs/CPU_BENCHMARK.md).
+
+## Build and test
+
+Use Python 3.10+, CMake 3.20+ and a C++17 compiler with `_Float16` support. Run from the repository root. The extension builds in place.
+
+```sh
+python3 -m venv .venv
+source .venv/bin/activate
+python -m pip install -r requirements-dev.txt
+cmake -S . -B build -DPython_EXECUTABLE="$(command -v python)" -DCMAKE_BUILD_TYPE=Release
+cmake --build build --parallel
+python -m pytest -q tests/runtime
+python -m benchmarks.cpu --profile smoke --output build/smoke.json
+```
+
+```python
+import litetorch as lt
+
+x = lt.randn([2, 64, 128], requires_grad=True)
+layer = lt.nn.Linear(128, 512)
+loss = layer(x).tanh().pow(2).sum()
+loss.backward()
+print(lt.build_info(), x.grad.shape)
+```
+
+The default build uses a sequential CPU backend. Configure with `-DCT_PARALLEL_BACKEND=pool` and set `CT_NUM_THREADS=4` before running Python to test the worker pool. Use `-DLT_PORTABLE=ON` to disable architecture-specific intrinsics or `LT_DISABLE_SME=1` at process startup to keep NEON and skip SME. Rebuild after changing CMake options. The original import path and [course graders](tests/run_course.py) remain available.
+
+## Original course materials
+
 # ClownpieceTorch-2026
 
 **Teaching Assistant:** cyl06
