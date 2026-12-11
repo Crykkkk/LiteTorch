@@ -219,7 +219,10 @@ class Optimizer:
     update: Tensor,
     group: Dict[str, Any],
   ) -> None:
-    parameter.copy_(parameter - group["lr"] * update)
+    if parameter.dtype == update.dtype and parameter.shape == update.shape:
+      parameter.add_(update, alpha=-group["lr"])
+    else:
+      parameter.copy_(parameter - group["lr"] * update)
 
   def step(self):
     """Compute and apply one update for every parameter with a gradient."""

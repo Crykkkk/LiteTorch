@@ -4,11 +4,12 @@
 
 from typing import List, Union
 import copy
+import math
 import threading
 
 from clownpiece.tensor import Tensor, zeros, zeros_like
 from clownpiece.autograd.autograd import Node, Edge
-from clownpiece.autograd.no_grad import no_grad
+from clownpiece.autograd.no_grad import is_grad_enabled, no_grad
 from clownpiece.utils_ import wrap_tuple
 
 
@@ -84,14 +85,11 @@ class Function(Node):
     
     # run backward pass
     def run(self, *args):
-      # your implement here
+        if not is_grad_enabled():
+            return self.backward(self.ctx, *args)
+        with no_grad():
+            return self.backward(self.ctx, *args)
 
-      # step 1. grad_inputs = self.backward(...) with no_grad
-      with no_grad():
-         grad_inputs = self.backward(self.ctx, *args)
-
-      # step 2. return grad_inputs
-         return grad_inputs
 
 class AccumulateGrad(Function):
     """
@@ -127,6 +125,17 @@ class AccumulateGrad(Function):
 """
     Clone Contiguous
 """
+
+class Cast(Function):
+    @staticmethod
+    def forward(ctx, x, dtype):
+        ctx.source_type = x.dtype
+        return x.to(dtype=dtype)
+
+    @staticmethod
+    def backward(ctx, grad):
+        return grad.to(dtype=ctx.source_type)
+
 
 class Clone(Function):
     @staticmethod
@@ -247,7 +256,7 @@ class Subscriptor(Function):
     
     @staticmethod
     def backward(ctx: Context, grad_output: Tensor):
-        grad_input = zeros(ctx.input_shape)
+        grad_input = zeros(ctx.input_shape, dtype=grad_output.dtype, device=grad_output.device)
         grad_input[ctx.index_or_slice].copy_(grad_output)
         return grad_input, None
     
@@ -302,6 +311,7 @@ def binary_op_forward_wrapper(forward_impl):
   # call forward_impl
   def wrapped_forward(ctx: Context, input1: Tensor, input2: Tensor):
       ctx.input_shapes = [list(input1.shape), list(input2.shape)]
+      ctx.needs_grad = (input1.requires_grad, input2.requires_grad)
       output = forward_impl(ctx, input1, input2)
       ctx.output_shape = list(output.shape)
       return output
@@ -314,10 +324,15 @@ def binary_op_backward_wrapper(backward_impl):
   # call reduce_broadcast to get grad_inputs
   def wrapped_backward(ctx: Context, grad_output: Tensor):
       grad_inputs = wrap_tuple(backward_impl(ctx, grad_output))
-      return tuple(
-          reduce_broadcast(grad_input, input_shape, ctx.output_shape)
-          for grad_input, input_shape in zip(grad_inputs, ctx.input_shapes)
-      )
+      results = []
+      for grad, shape, needed in zip(grad_inputs, ctx.input_shapes, ctx.needs_grad):
+          if not needed:
+              results.append(None)
+          elif shape == ctx.output_shape:
+              results.append(grad)
+          else:
+              results.append(reduce_broadcast(grad, shape, ctx.output_shape))
+      return tuple(results)
 
   return wrapped_backward
 
@@ -354,7 +369,8 @@ class Mul(Function):
     @binary_op_backward_wrapper
     def backward(ctx, grad_output):
         input1, input2 = ctx.get_saved_tensors()
-        return grad_output * input2, grad_output * input1
+        return (grad_output * input2 if ctx.needs_grad[0] else None,
+                grad_output * input1 if ctx.needs_grad[1] else None)
     
 class Div(Function):
     @staticmethod
@@ -522,6 +538,24 @@ class MatMul(Function):
         else:
             grad_output_matrix = grad_output
 
+        # Shared weights across a batch: reduce over batch and sequence
+        # directly in GEMM instead of allocating [batch, in, out].
+        if input1.dim() > 2 and input2.dim() == 2:
+            dx = dw = None
+            rows = math.prod(input1.shape[:-1])
+            if input1.requires_grad:
+                dx = grad_output.matmul(input2.transpose(-1, -2))
+            if input2.requires_grad:
+                x = input1.reshape([rows, input1.shape[-1]])
+                dy = grad_output.reshape([rows, input2.shape[-1]])
+                # Linear stores [out, in]. Produce its gradient in that
+                # physical order so the subsequent transpose is a free view.
+                if input2.stride()[0] == 1:
+                    dw = dy.transpose(0, 1).matmul(x).transpose(0, 1)
+                else:
+                    dw = x.transpose(0, 1).matmul(dy)
+            return dx, dw
+
         grad_input1 = grad_output_matrix.matmul(
             input2_matrix.transpose(-1, -2)
         )
@@ -624,7 +658,7 @@ class Max(Function):
             grad_output = grad_output.unsqueeze(ctx.dim)
             indices = indices.unsqueeze(ctx.dim)
 
-        grad_input = zeros(ctx.input_shape)
+        grad_input = zeros(ctx.input_shape, dtype=grad_output.dtype, device=grad_output.device)
         grad_input.scatter_(ctx.dim, indices, grad_output)
         return grad_input
     
@@ -775,7 +809,7 @@ class Narrow(Function):
         dim = ctx.dim
         start = ctx.start 
         length = ctx.length
-        grad_input = zeros(input_shape)
+        grad_input = zeros(input_shape, dtype=grad_output.dtype, device=grad_output.device)
         grad_input.narrow(dim, start, length).copy_(grad_output)
         return grad_input
 

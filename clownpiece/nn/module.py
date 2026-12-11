@@ -62,6 +62,18 @@ class Module(object):
         module.train(flag)
     return self
 
+  def to(self, device=None, *, dtype=None):
+    """Move parameters, gradients and buffers while preserving optimizer references."""
+    if dtype in ("int32", "int64") or device in ("int32", "int64"):
+      raise TypeError("Module parameters must be floating point")
+    from clownpiece import no_grad
+    with no_grad():
+      for tensor in (*self.parameters(), *self.buffers()):
+        tensor._impl = tensor.to(device, dtype=dtype)._impl
+        if tensor.grad is not None:
+          tensor.grad = tensor.grad.to(device, dtype=dtype)
+    return self
+
   def eval(self):
     # set module and submodule to inferencing mode
     return self.train(False)

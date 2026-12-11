@@ -29,6 +29,9 @@ ext_modules = [
         'tensor_impl',
         sources=[
             "tensor/meta.cc",
+            "tensor/runtime.cc",
+            "tensor/cpu.cc",
+            "tensor/sme.cc",
             "tensor/tensor.cc",
             "tensor/tensor_pybind.cc"
         ],

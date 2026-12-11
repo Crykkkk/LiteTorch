@@ -5,6 +5,7 @@ import threading
 from typing import Dict, List, Optional, Union
 
 from clownpiece.tensor import Tensor, ones_like, zeros_like
+from clownpiece.autograd.no_grad import no_grad
 from clownpiece.utils_ import wrap_tuple
 
 """
@@ -23,14 +24,9 @@ class Node():
     def run(self, *args, **kargs):
         raise NotImplementedError("run method not implemented for abstract Node instance")
     
-    # define __hash__ and __eq__ to use Node as dict's key
-    def __hash__(self):
-        return hash(self.node_id)
-    
-    def __eq__(self, other):
-        if not isinstance(other, Node):
-            return False
-        return self.node_id == other.node_id
+    # Graph-local node numbers are for diagnostics. Object identity stays
+    # stable when a shared subgraph is traversed again.
+
 
 class Edge():
 
@@ -169,9 +165,12 @@ class GraphTask():
         
     # execute
     def run(self):
-        return self._run_multi_thread()
+        # Single-device eager execution parallelizes within CPU kernels.
+        if os.getenv("CT_AUTOGRAD_PARALLEL") == "1":
+            return self._run_multi_thread()
+        with no_grad():
+            return self._run_single_thread()
 
-    # for debug
     def _run_single_thread(self):
         # perform topological sort to execute the graph
         ready = deque(
@@ -193,7 +192,6 @@ class GraphTask():
                     inputs = self.inputs_buffer.pop(target)
                     ready.append(NodeTask(target, inputs, self))
 
-    # for production
     def _run_multi_thread(self):
         ready = queue.Queue()
 

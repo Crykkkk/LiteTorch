@@ -1,7 +1,10 @@
+#include "cpu.h"
 #include <pybind11/pybind11.h>
 #include <pybind11/operators.h>
 #include <pybind11/stl.h>
 #include <sstream>
+#include <climits>
+#include <cstring>
 #include "tensor.h"
 #include "meta.h"
 #include <string>
@@ -32,14 +35,85 @@ using Storage = at::Storage;
 using slice_t = at::slice_t;
 
 void parse_nested_list(const py::handle& obj, std::vector<at::dtype>& data, shape_t& shape, int depth);
-slice_t py_slice_to_slice_t(const py::slice& s, ssize_t dim_size);
-template <typename Tensor>
-std::vector<slice_t> parse_index(const Tensor& self, const py::object &idx);
+Tensor indexed_view(const Tensor& self, py::object index);
 Tensor tensor_reshape_wrapper(const Tensor &self, py::args args, bool copy);
 Tensor tensor_view_wrapper(const Tensor &self, py::args args);
 py::object tensor_to_list(const at::Tensor& tensor);
 
+py::object scalar(const Tensor& t, size_t offset) {
+    const auto& storage = t.get_storage();
+    if (at::is_integer(t.type())) return py::int_(storage.read_int(offset));
+    return py::float_(storage.read_float(offset));
+}
+
+void read_indices(py::handle obj, size_t depth, shape_t& shape, std::vector<int64_t>& data) {
+    if (!py::isinstance<py::list>(obj)) {
+        if (depth != shape.size()) throw py::value_error("Ragged index tensor");
+        data.push_back(py::cast<int64_t>(obj));
+        return;
+    }
+    auto items = py::reinterpret_borrow<py::list>(obj);
+    if (depth == shape.size()) shape.push_back(static_cast<int>(items.size()));
+    if (shape.at(depth) != static_cast<int>(items.size())) throw py::value_error("Ragged index tensor");
+    for (auto item : items) read_indices(item, depth + 1, shape, data);
+}
+
 PYBIND11_MODULE(tensor_impl, m) {
+    m.def("build_info", [] {
+        const char* policy = "seq";
+        size_t threads = 1;
+#if defined(CT_PARALLEL_THREAD_POOL)
+        policy = "pool";
+#elif defined(CT_PARALLEL_THREAD_PER_OP)
+        policy = "thread";
+#elif defined(CT_PARALLEL_OPENMP)
+        policy = "openmp";
+#endif
+        if (std::string(policy) != "seq") threads = at::parallel_detail::configured_num_threads();
+        py::dict info;
+        info["threads"] = threads;
+        info["backend"] = policy;
+        info["compiler"] = __VERSION__;
+        info["cuda"] = false;
+#ifdef NDEBUG
+        info["assertions"] = false;
+#else
+        info["assertions"] = true;
+#endif
+        info["sme"] = at::cpu::sme_enabled();
+#if defined(__ARM_NEON) && !defined(LT_PORTABLE)
+        info["neon"] = true;
+#else
+        info["neon"] = false;
+#endif
+        return info;
+    });
+    m.def("memory_stats", [] {
+        const auto s = at::allocator(at::Device::CPU).stats();
+        py::dict result;
+        result["active_bytes"] = s.active_bytes;
+        result["peak_bytes"] = s.peak_bytes;
+        result["cached_bytes"] = s.cached_bytes;
+        result["allocations"] = s.allocations;
+        result["reuses"] = s.reuses;
+        return result;
+    });
+    m.def("reset_peak_memory_stats", [] { at::allocator(at::Device::CPU).reset_peak(); });
+    m.def("empty_cache", [] { at::allocator(at::Device::CPU).clear(); });
+    m.def("check_device", [](const std::string& name) { at::allocator(at::parse_device(name)); });
+    m.def("typed_empty", [](const shape_t& dims, const std::string& type, const std::string& device) {
+        return Tensor(dims, at::parse_type(type), at::parse_device(device));
+    });
+    m.def("index_tensor", [](py::object values, const std::string& type) {
+        shape_t shape;
+        std::vector<int64_t> data;
+        read_indices(values, 0, shape, data);
+        Tensor out(shape, at::parse_type(type));
+        if (static_cast<size_t>(out.numel()) != data.size()) throw py::value_error("Ragged index tensor");
+        for (size_t i = 0; i < data.size(); ++i) out.get_storage().write_int(i, data[i]);
+        return out;
+    });
+
     py::class_<at::Tensor, std::shared_ptr<at::Tensor>>(m, "TensorBaseImpl")
         .def(py::init<>())
         .def("__repr__",
@@ -52,78 +126,38 @@ PYBIND11_MODULE(tensor_impl, m) {
         )
         /*** Part Ø: Bindings for graderlib ***/
         .def_property_readonly("shape", &at::Tensor::get_shape)
-        .def("data_at", &at::Tensor::get_data_at, py::arg("index"),
-            "Get the data at the specified index. This is for graderlib use only.")
-        .def("change_data_at", [](at::Tensor &self, int index, dtype value) {
-            self.get_data_at(index) = value;
-        }, py::arg("index"), py::arg("value"),
-            "Change the data at the specified index. This is for graderlib use only.")
+        .def_property_readonly("device", [](const Tensor& t) {
+            return t.device() == at::Device::CPU ? "cpu" : "cuda";
+        })
+        .def_property_readonly("dtype", [](const Tensor& t) { return at::type_name(t.type()); })
+        .def_property_readonly("stride", &Tensor::get_stride)
+        .def_property_readonly("storage_offset", py::overload_cast<>(&Tensor::get_offset, py::const_))
+        .def_property_readonly("nbytes", [](const Tensor& t) { return t.numel()*at::element_size(t.type()); })
+        .def("cast", [](const Tensor& t, const std::string& name) { return t.cast(at::parse_type(name)); })
+        .def("data_at", [](const Tensor& t, int i) { return scalar(t, t.offset_at(i)); })
+        .def("change_data_at", [](Tensor& t, int i, float value) {
+            t.get_storage().write_float(t.offset_at(i), value);
+        })
         .def("tolist", &tensor_to_list)
         .def(py::pickle(
-            [](const at::Tensor& t) {
-                std::cout<<"Serializing TensorBaseImpl to Python tuple..."<<std::endl;
-                shape_t shape = t.get_shape();
-                std::vector<at::dtype> data;
-                std::cout<<"Shape=";
-                for (const auto& dim : shape) {
-                    std::cout<<dim<<" ";
-                }
-                std::cout<<std::endl;
-                if (t.is_contiguous()) {
-                    std::cout<<"Tensor is contiguous, using storage directly."<<std::endl;
-                    const Storage& storage = t.get_storage();
-                    data.resize(storage.size);
-                    std::memcpy(data.data(), storage.data.get(), storage.size * sizeof(at::dtype));
-                    std::cout<<"Data=";
-                    for (const auto& val : data) {
-                        std::cout<<val<<" ";
-                    }
-                    std::cout<<std::endl;
-                    
-                } else {
-                    std::cout<<"Tensor is not contiguous, sampling elements."<<std::endl;
-                    // 逐元素采样
-                    size_t ndim = shape.size();
-                    std::vector<size_t> indices(ndim, 0);
-                    size_t total = 1;
-                    for (auto d : shape) total *= d;
-                    data.reserve(total);
-                    while (true) {
-                        // indices: vector<size_t> -> vector<int>
-                        std::vector<int> int_indices;
-                        int_indices.reserve(indices.size());
-                        for (auto idx : indices) int_indices.push_back(static_cast<int>(idx));
-                        data.push_back(t[int_indices].item()); // 用你的标量提取方法
-                        // 增加 indices
-                        int dim = ndim - 1;
-                        while (dim >= 0) {
-                            indices[dim]++;
-                            if (indices[dim] < static_cast<size_t>(shape[dim])) break;
-                            indices[dim] = 0;
-                            dim--;
-                        }
-                        if (dim < 0) break;
-                    }
-                }
-                return py::make_tuple(shape, data);
+            [](const Tensor& t) {
+                auto flat = t.contiguous();
+                size_t width = at::element_size(t.type());
+                const char* bytes = static_cast<const char*>(flat.get_storage().host());
+                return py::make_tuple(t.get_shape(), at::type_name(t.type()),
+                    py::bytes(t.numel() ? bytes + flat.get_offset()*width : "", t.numel()*width));
             },
-            [](py::tuple t) {
-                if (t.size() != 2)
-                    throw std::runtime_error("Invalid state for TensorBase!");
-                shape_t shape = t[0].cast<shape_t>();
-                std::cout<<"Deserializing TensorBaseImpl from Python tuple..."<<std::endl;
-                std::cout<<"Shape=";
-                for (const auto& dim : shape) {
-                    std::cout<<dim<<" ";
+            [](py::tuple state) {
+                if (state.size() == 2) {
+                    return Tensor(state[0].cast<shape_t>(), state[1].cast<std::vector<float>>());
                 }
-                std::cout<<std::endl;
-                std::vector<at::dtype> data = t[1].cast<std::vector<at::dtype>>();
-                std::cout<<"Data=";
-                for (const auto& val : data) {
-                    std::cout<<val<<" ";
-                }
-                std::cout<<std::endl;
-                return at::Tensor(shape, data);
+                if (state.size() != 3) throw py::value_error("Invalid tensor state");
+                Tensor t(state[0].cast<shape_t>(), at::parse_type(state[1].cast<std::string>()));
+                const auto bytes = state[2].cast<std::string>();
+                if (bytes.size() != t.numel()*at::element_size(t.type()))
+                    throw py::value_error("Incorrect serialized tensor size");
+                if (!bytes.empty()) std::memcpy(t.get_storage().host(), bytes.data(), bytes.size());
+                return t;
             }
         ))
 
@@ -150,7 +184,10 @@ PYBIND11_MODULE(tensor_impl, m) {
         .def("__deepcopy__", &at::Tensor::clone, RELEASE_GIL, "Create a deep copy of the tensor")
 
         /* item() */
-        .def("item", &at::Tensor::item, "Get the single value of a singleton tensor")
+        .def("item", [](const Tensor& t) {
+            if (t.numel() != 1) throw py::value_error("item requires a single value");
+            return scalar(t, t.get_offset());
+        })
 
 
 
@@ -166,6 +203,7 @@ PYBIND11_MODULE(tensor_impl, m) {
 
         .def("clone", &at::Tensor::clone, RELEASE_GIL)
         .def("contiguous", &at::Tensor::contiguous, RELEASE_GIL, "Make the tensor contiguous")
+        .def("add_", &Tensor::add_, py::arg("other"), py::arg("alpha") = 1.f, RELEASE_GIL)
         .def("copy_", &at::Tensor::copy_, py::arg("other"), RELEASE_GIL, "Copy data from another tensor")
         .def("scatter_", &at::Tensor::scatter_,
              py::arg("dim"), py::arg("index"), py::arg("src"), RELEASE_GIL,
@@ -174,126 +212,18 @@ PYBIND11_MODULE(tensor_impl, m) {
 
 
         /*** Part III: subscriptor ***/
-        .def("__getitem__", [](const at::Tensor &self, const at::veci &index) {
-            // std::cout<<"Getting tensor with vector of indices: ";
-            return self[index];
-        }, "Get a tensor using a vector of indices")
-        .def("__getitem__", [](const at::Tensor &self, int index) {
-            // std::cout<<"Getting tensor with single index: "<<index<<std::endl;
-            return self[index];
-        }, "Get a tensor using a single index")
-        .def("__getitem__", [](const at::Tensor &self, py::object idx) {
-            // std::cout<<"Getting tensor with index object: "<<py::str(idx)<<std::endl;
-            
-            // Check for mixed indexing case
-            if (py::isinstance<py::tuple>(idx)) {
-                auto t = idx.cast<py::tuple>();
-                bool has_int = false, has_slice = false;
-                
-                for (size_t i = 0; i < t.size(); ++i) {
-                    auto item = t[i];
-                    if (py::isinstance<py::int_>(item)) has_int = true;
-                    else if (py::isinstance<py::slice>(item) || py::isinstance<py::tuple>(item)) has_slice = true;
-                }
-                
-                if (has_int && has_slice){                                                                   
-                    // Mixed indexing case: convert to pure slicing
-                    std::vector<slice_t> slices;
-                    
-                    for (size_t i = 0; i < t.size(); ++i) {
-                        auto item = t[i];
-                        if (py::isinstance<py::int_>(item)) {
-                            int index = item.cast<int>();
-                            slices.emplace_back(index, index + 1);
-                        } else if (py::isinstance<py::slice>(item)) {
-                            slice_t slice = py_slice_to_slice_t(item.cast<py::slice>(), self.size(i));
-                            slices.push_back(slice);
-                        } else if (py::isinstance<py::tuple>(item)) {
-                            auto subt = item.cast<py::tuple>();
-                            if (subt.size() == 2) {
-                                slices.emplace_back(subt[0].cast<int>(), subt[1].cast<int>());
-                            } else {
-                                throw std::runtime_error("Invalid tuple size for slice");
-                            }
-                        } else {
-                            throw std::runtime_error("Invalid index type in tuple");
-                        }
-                    }
-                    
-                    // Apply all slices together
-                    at::Tensor result = self[slices];
-                    
-                    // Now squeeze out the dimensions that were indexed with integers
-                    for (size_t i = 0; i < t.size(); ++i) {
-                        if (py::isinstance<py::int_>(t[i])) {
-                            // Need to squeeze dimension i, but account for already squeezed dimensions
-                            int dim_to_squeeze = i;
-                            for (size_t j = 0; j < i; ++j) {
-                                if (py::isinstance<py::int_>(t[j])) {
-                                    dim_to_squeeze--;
-                                }
-                            }
-                            result = result.squeeze(dim_to_squeeze);
-                        }
-                    }
-                    return result;
-                }
+        .def("__getitem__", &indexed_view)
+        .def("__setitem__", [](Tensor& self, py::object index, py::object value) {
+            auto target = indexed_view(self, index);
+            if (py::isinstance<Tensor>(value)) {
+                target.copy_(value.cast<const Tensor&>());
+            } else if (at::is_integer(target.type())) {
+                if (target.numel() != 1) throw py::value_error("Expected a scalar destination");
+                target.get_storage().write_int(target.get_offset(), value.cast<int64_t>());
+            } else {
+                target = value.cast<float>();
             }
-            
-            // Normal case: use parse_index
-            auto slices = parse_index(self, idx);
-            // std::cout<<"Parsed slices: ";
-            // for(auto & slice : slices) {
-            //     std::cout<<"slice="<<slice.first<<":"<<slice.second<<std::endl;
-            // }
-            
-            // Special case: if there's only one slice, use the single slice operator
-            if (slices.size() == 1) {
-                auto p = self[slices[0]];
-                return p;
-            }
-            
-            auto p = self[slices];
-            // std::cout<<"new_shape=";
-            // for (const auto& dim : p.get_shape()) {
-            //     std::cout<<dim<<" ";
-            // }
-            // std::cout<<std::endl;
-            // std::cout<<"stride_=";
-            // for (const auto& dim : p.get_stride()) {
-            //     std::cout<<dim<<" ";
-            // }
-            // std::cout<<std::endl;
-            // std::cout<<"storage.size="<<p.numel()<<std::endl;
-            // for(int i = 0; i < p.numel(); i++) {
-            //   std::cout<<p[i]<<" ";
-            // }
-            // std::cout<<std::endl;
-            return p;
-            
-        }, "Get a sliced tensor (supports int, slice, tuple of int/slice)")
-
-        .def("__setitem__", [](at::Tensor& self, const at::veci& index, float value) {
-            self[index] = value;
-        }, "Set a tensor value using a vector of indices")
-        .def("__setitem__", [](at::Tensor& self, int index, float value) {
-            self[index] = value;
-        }, "Set a tensor value using a single index")
-        .def("__setitem__", [](at::Tensor& self, py::object idx, float value) {
-            auto slices = parse_index(self, idx);
-            self[slices] = value;
-        }, "Set a sliced tensor (supports int, slice, tuple of int/slice)")
-        .def("__setitem__", [](at::Tensor& self, int index, const at::Tensor& other) {
-            for(int i = 0; i < other.numel(); i++) {
-                self[index].data_at(i) = other.data_at(i);
-            }
-        }, "Set a sliced tensor using a another sliced tensor")
-        .def("__setitem__", [](at::Tensor& self, py::object idx, const at::Tensor& other){
-            auto slices = parse_index(self, idx);
-            self[slices] = other;
-        }, "Set a sliced tensor with another tensor (supports int, slice, tuple of int/slice)")
-
-
+        })
 
         /*** Part IV: Element-wise Binary and Unary Operators ***/
         .def("__gt__", [](const at::Tensor &a, const at::Tensor &b) { return a > b; }, RELEASE_GIL)
@@ -635,7 +565,7 @@ void parse_nested_list(const py::handle& obj, std::vector<at::dtype>& data, shap
         }
 
         // Only add a new dimension if we're going deeper than before
-        if (depth >= shape.size()) {
+        if (static_cast<size_t>(depth) >= shape.size()) {
             shape.push_back(list.size());
         } else if (list.size() != static_cast<size_t>(shape[depth])) {
             throw std::runtime_error("Inconsistent list lengths in nested lists.");
@@ -651,60 +581,50 @@ void parse_nested_list(const py::handle& obj, std::vector<at::dtype>& data, shap
     }
 }
 
-slice_t py_slice_to_slice_t(const py::slice& s, ssize_t dim_size) {
-    py::ssize_t start, stop, step, slicelength;
-    if (!s.compute(dim_size, &start, &stop, &step, &slicelength)) {
-        throw std::runtime_error("Invalid Python slice");
-    }
-    if (step != 1) {
-        throw std::runtime_error("Only step=1 is supported");
-    }
-    return slice_t(static_cast<int>(start), static_cast<int>(stop));
-}
-
-// 递归处理索引对象
-template <typename Tensor>
-std::vector<slice_t> parse_index(const Tensor& self, const py::object &idx) {
-    std::vector<slice_t> slices;
-
-    if (py::isinstance<py::tuple>(idx)) {
-        auto t = idx.cast<py::tuple>();
-        
-        // For pure slice/int cases (non-mixed indexing)
-        for (size_t i = 0; i < t.size(); ++i) {
-            auto item = t[i];
-            if (py::isinstance<py::int_>(item)) {
-                int index = item.cast<int>();
-                slices.emplace_back(index, index + 1);
-            } else if (py::isinstance<py::slice>(item)) {
-                slices.push_back(py_slice_to_slice_t(item.cast<py::slice>(), self.size(i)));
-            } else if (py::isinstance<py::tuple>(item)) {
-                auto subt = item.cast<py::tuple>();
-                if (subt.size() == 2) {
-                    slices.emplace_back(subt[0].cast<int>(), subt[1].cast<int>());
-                } else {
-                    throw std::runtime_error("Invalid tuple size for slice");
-                }
-            } else {
-                throw std::runtime_error("Invalid index type in tuple");
-            }
+// Integer indices drop an axis. Positive-step slices change metadata only.
+// Legacy lists of integers and (start, stop) slice pairs remain supported.
+Tensor indexed_view(const Tensor& self, py::object index) {
+    py::tuple items = py::isinstance<py::tuple>(index) || py::isinstance<py::list>(index)
+                      ? py::tuple(index) : py::make_tuple(index);
+    if (items.size() > size_t(self.dim())) throw std::runtime_error("Too many indices");
+    if (items.empty()) return self;
+    shape_t shape;
+    stride_t stride;
+    int64_t offset = self.get_offset();
+    for (int d = 0; d < self.dim(); ++d) {
+        const int size = self.size(d), step_in = self.get_stride()[d];
+        if (size_t(d) >= items.size()) {
+            shape.push_back(size);
+            stride.push_back(step_in);
+            continue;
         }
-    } else if (py::isinstance<py::slice>(idx)) {
-        slices.push_back(py_slice_to_slice_t(idx.cast<py::slice>(), self.size(0)));
-    } else if (py::isinstance<py::int_>(idx)) {
-        int index = idx.cast<int>();
-        slices.emplace_back(index, index + 1);
-    } else if (py::isinstance<py::tuple>(idx)) {
-        auto subt = idx.cast<py::tuple>();
-        if (subt.size() == 2) {
-            slices.emplace_back(subt[0].cast<int>(), subt[1].cast<int>());
+        auto key = items[d];
+        if (py::isinstance<py::int_>(key)) {
+            auto pos = key.cast<int64_t>();
+            if (pos < 0) pos += size;
+            if (pos < 0 || pos >= size) throw std::runtime_error("Index out of range");
+            offset += pos * step_in;
+            continue;
+        }
+        py::slice slice;
+        if (py::isinstance<py::slice>(key)) {
+            slice = key.cast<py::slice>();
+        } else if (py::isinstance<py::tuple>(key) && py::len(key) == 2) {
+            auto bounds = key.cast<py::tuple>();
+            slice = py::slice(bounds[0], bounds[1], py::none());
         } else {
-            throw std::runtime_error("Invalid tuple size for slice");
+            throw py::type_error("Expected an integer or slice");
         }
-    } else {
-        throw std::runtime_error("Unsupported index type");
+        py::ssize_t start, stop, step, length;
+        if (!slice.compute(size, &start, &stop, &step, &length)) throw py::error_already_set();
+        if (step <= 0) throw py::value_error("Slice step must be positive");
+        if (step_in && step > INT_MAX / step_in) throw std::overflow_error("Slice stride overflow");
+        shape.push_back(static_cast<int>(length));
+        stride.push_back(static_cast<int>(step * step_in));
+        offset += start * step_in;
     }
-    return slices;
+    if (offset > INT_MAX) throw std::overflow_error("Slice offset overflow");
+    return Tensor(shape, stride, static_cast<int>(offset), self.get_storage());
 }
 
 Tensor tensor_reshape_wrapper(const Tensor &self, py::args args, bool copy = false) {
@@ -732,40 +652,15 @@ Tensor tensor_view_wrapper(const Tensor &self, py::args args) {
     return self.view(shape);
 }
 
-// 递归辅助函数
-py::object tensor_to_list_recursive(const at::Tensor& tensor, int dim, std::vector<int> indices) {
-    // 如果是最后一维
-    if (dim == tensor.dim() - 1) {
-        py::list l;
-        int len = tensor.size(dim);
-        for (int i = 0; i < len; ++i) {
-            indices.push_back(i);
-            // 计算flat index
-            int flat_idx = tensor.get_offset();
-            const auto& stride = tensor.get_stride();
-            for (int d = 0; d < tensor.dim(); ++d)
-                flat_idx += indices[d] * stride[d];
-            l.append(py::float_(tensor.get_storage().data[flat_idx]));
-            indices.pop_back();
-        }
-        return l;
-    } else {
-        py::list l;
-        int len = tensor.size(dim);
-        for (int i = 0; i < len; ++i) {
-            indices.push_back(i);
-            l.append(tensor_to_list_recursive(tensor, dim + 1, indices));
-            indices.pop_back();
-        }
-        return l;
-    }
+py::object to_list(const Tensor& t, int d, size_t offset) {
+    if (d == t.dim()) return scalar(t, offset);
+    py::list result(t.size(d));
+    for (int i = 0; i < t.size(d); ++i)
+        result[i] = to_list(t, d + 1, offset + i*t.get_stride()[d]);
+    return result;
 }
 
-// 对外接口
-py::object tensor_to_list(const at::Tensor& tensor) {
-    if (tensor.dim() == 0) {
-        // 标量
-        return py::float_(tensor.item());
-    }
-    return tensor_to_list_recursive(tensor, 0, {});
+py::object tensor_to_list(const Tensor& t) {
+    if (!t.dim() && !t.numel()) return py::list();
+    return to_list(t, 0, t.get_offset());
 }

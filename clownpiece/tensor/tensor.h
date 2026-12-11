@@ -3,6 +3,7 @@
 #define TENSOR_H 1
 
 #include "meta.h"
+#include "runtime.h"
 #include <algorithm>
 #include <atomic>
 #include <condition_variable>
@@ -37,8 +38,8 @@ namespace parallel_detail {
     return hw == 0 ? 1 : static_cast<size_t>(hw);
   }
 
-  inline size_t worker_count(size_t work) {
-    if (work < kMinParallelWork) {
+  inline size_t worker_count(size_t work, size_t threshold) {
+    if (work < threshold) {
       return 1;
     }
     return std::max<size_t>(1, std::min(configured_num_threads(), work));
@@ -120,12 +121,15 @@ namespace parallel_detail {
   }
 
   template <typename Func>
-  void parallel_for(size_t begin, size_t end, Func fn) {
+  void parallel_for(size_t begin, size_t end, Func fn, size_t threshold = kMinParallelWork) {
     if (end <= begin) {
       return;
     }
 
-    size_t tasks = worker_count(end - begin);
+#if !defined(CT_PARALLEL_THREAD_PER_OP) && !defined(CT_PARALLEL_THREAD_POOL) && !defined(CT_PARALLEL_OPENMP)
+    sequential_for(begin, end, fn);
+#else
+    size_t tasks = worker_count(end - begin, threshold);
     if (tasks == 1) {
       sequential_for(begin, end, fn);
       return;
@@ -163,7 +167,7 @@ namespace parallel_detail {
       fn(static_cast<size_t>(i));
     }
 #elif defined(CT_PARALLEL_THREAD_POOL)
-    std::atomic<size_t> remaining(tasks);
+    size_t remaining = tasks;
     std::exception_ptr error = nullptr;
     std::mutex error_mutex;
     std::mutex done_mutex;
@@ -181,69 +185,22 @@ namespace parallel_detail {
           }
         }
 
-        if (remaining.fetch_sub(1) == 1) {
+        std::lock_guard<std::mutex> guard(done_mutex);
+        if (--remaining == 0) {
           done_condition.notify_one();
         }
       });
     }
 
     std::unique_lock<std::mutex> lock(done_mutex);
-    done_condition.wait(lock, [&]() { return remaining.load() == 0; });
+    done_condition.wait(lock, [&]() { return remaining == 0; });
     if (error != nullptr) {
       std::rethrow_exception(error);
     }
-#else
-    sequential_for(begin, end, fn);
+#endif
 #endif
   }
 }
-
-class Storage {
-
- public:
-  sptr<dtype[]> data;
-  size_t size;
-
-  Storage() : size(0) {
-    data = nullptr;
-  }
-  Storage(size_t size) : size(size) {
-    data = sptr<dtype []>(new dtype[size]);
-  }
-  Storage(size_t size, dtype value) : size(size) {
-    data = sptr<dtype []>(new dtype[size]);
-    std::fill(data.get(), data.get() + size, value);
-  }
-  Storage(size_t size, std::function<dtype()> generator) : size(size) {
-    data = sptr<dtype []>(new dtype[size]);
-    for (size_t i = 0; i < size; ++i) {
-      data[i] = generator();
-    }
-  }
-  Storage(const vec<dtype>& data) : size(data.size()) {
-    this->data = sptr<dtype []>(new dtype[size]);
-    std::copy(data.begin(), data.end(), this->data.get());
-  }
-  
-  ~Storage() = default;
-
-  dtype& operator[](size_t index) const {
-    return data[index];
-  }
-
-  // note that storage is essentally a wrapper of some meta data, so move assignment is unnecessary
-  // same argument applies for tensors.
-  Storage(const Storage& other) = default;
-  Storage& operator=(const Storage& other) = default;
-
-  Storage clone() const {
-    Storage cloned = Storage(this->size);
-    std::copy(data.get(), data.get() + size, cloned.data.get());
-    return cloned;
-  }
-};
-
-
 
 class Tensor {
 
@@ -269,7 +226,15 @@ class Tensor {
   size_t offset_at(size_t index) const;
   Tensor();
   Tensor(dtype value);
-  explicit Tensor(const shape_t& shape);
+  explicit Tensor(const shape_t& shape, DType type = DType::Float32, Device device = Device::CPU);
+  Device device() const { return storage_.device(); }
+  DType type() const { return storage_.type(); }
+  float* data() const {
+    float* base = storage_.floats();
+    return num_ ? base + offset_ : base;
+  }
+  Tensor cast(DType target) const;
+  Tensor as_float() const;
   explicit Tensor(const shape_t& shape, dtype value);
   explicit Tensor(const shape_t& shape, std::function<dtype()> generator);
   explicit Tensor(const shape_t& shape, const vec<dtype>& data);
@@ -311,6 +276,7 @@ class Tensor {
   Tensor clone() const;
   Tensor contiguous() const;
   Tensor copy_(const Tensor& other) const;
+  void add_(const Tensor& other, float alpha) const;
   Tensor scatter_(int dim, const Tensor& index, const Tensor& src) const;
   
   // Helper
@@ -339,29 +305,7 @@ class Tensor {
   Tensor operator-() const;
 
   template <typename Func>
-  Tensor apply_unary_op(Func f) const {
-      Tensor out(get_shape());
-
-      parallel_detail::parallel_for(0, num_, [&](size_t i) {
-          out.data_at(i) = f(data_at(i));
-      });
-
-      return out;
-  }
-
-  template <typename Func>
-  friend Tensor apply_binary_op(Func f, const Tensor& lhs, const Tensor& rhs) {
-      std::pair<Tensor, Tensor> bc_lr = Tensor::broadcast(lhs, rhs);
-      Tensor lhs_bc = bc_lr.first;
-      Tensor rhs_bc = bc_lr.second;
-      Tensor out = Tensor(lhs_bc.get_shape());
-
-      parallel_detail::parallel_for(0, lhs_bc.numel(), [&](size_t i) {
-          out.data_at(i) = f(lhs_bc.data_at(i), rhs_bc.data_at(i));
-      });
-
-      return out;
-  }
+  Tensor apply_unary_op(Func f) const;
 
   friend Tensor operator+(const Tensor& lhs, const Tensor& rhs);
   // how is tensor +-*/ scalar handled?
@@ -495,19 +439,6 @@ class Tensor {
 /*
   non-member version operations on Tensor.
 */
-
-template <typename Func>
-Tensor apply_unary_op(Tensor in, Func f) {
-    Tensor out(in.get_shape());
-
-    parallel_detail::parallel_for(0, in.numel(), [&](size_t i) {
-        out.data_at(i) = f(in.data_at(i));
-    });
-
-    return out;
-}
-
-// Binary Op 要先实现广播
 
 Tensor abs(const Tensor& tensor);
 

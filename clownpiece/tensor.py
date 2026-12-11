@@ -16,6 +16,8 @@ def is_grad_enabled():
   return is_grad_enabled()
 
 def is_grad_enabled_with_params(*args):
+  if not is_grad_enabled():
+    return False
   flatten_args = []
   for arg in args:
     if isinstance(arg, (list, tuple)):
@@ -23,7 +25,7 @@ def is_grad_enabled_with_params(*args):
     else:
       flatten_args.append(arg)
   
-  return is_grad_enabled() and any(tensor.requires_grad for tensor in flatten_args if isinstance(tensor, Tensor))
+  return any(tensor.requires_grad for tensor in flatten_args if isinstance(tensor, Tensor))
 
 
 def scalar_to_tensorbase(function):
@@ -120,8 +122,9 @@ class TensorBase:
 
   @classmethod
   def randn_like(cls, tensor, **kwargs):
-    impl = cp.TensorBaseImpl.randn_like(tensor._impl)
-    return cls(impl, **kwargs)
+    kwargs.setdefault("device", tensor.device)
+    kwargs.setdefault("dtype", tensor.dtype)
+    return cls.randn(tensor.shape, **kwargs)
 
   @classmethod
   def ones(cls, shape, **kwargs):
@@ -130,8 +133,9 @@ class TensorBase:
   
   @classmethod
   def ones_like(cls, tensor, **kwargs):
-    impl = cp.TensorBaseImpl.ones_like(tensor._impl)
-    return cls(impl, **kwargs)
+    kwargs.setdefault("device", tensor.device)
+    kwargs.setdefault("dtype", tensor.dtype)
+    return cls.ones(tensor.shape, **kwargs)
   
   @classmethod
   def zeros(cls, shape, **kwargs):
@@ -140,22 +144,23 @@ class TensorBase:
   
   @classmethod
   def zeros_like(cls, tensor, **kwargs):
-    impl = cp.TensorBaseImpl.zeros_like(tensor._impl)
-    return cls(impl, **kwargs)
+    kwargs.setdefault("device", tensor.device)
+    kwargs.setdefault("dtype", tensor.dtype)
+    return cls.zeros(tensor.shape, **kwargs)
   
   @classmethod
   def empty(cls, shape, **kwargs):
-    impl = cp.TensorBaseImpl.empty(shape)
+    impl = cp.typed_empty(shape, kwargs.pop("dtype", None) or "float32", kwargs.pop("device", "cpu"))
     return cls(impl, **kwargs)
   
   @classmethod
   def empty_like(cls, tensor, **kwargs):
-    impl = cp.TensorBaseImpl.empty_like(tensor._impl)
-    return cls(impl, **kwargs)
+    kwargs.setdefault("device", tensor.device)
+    kwargs.setdefault("dtype", tensor.dtype)
+    return cls.empty(tensor.shape, **kwargs)
   
   @classmethod
   def stack(cls, inputs: List["TensorBase"], dim=0, **kwargs):
-    print("Base Stack called with inputs:", inputs, "dim:", dim)
     if not isinstance(inputs, (list, tuple)):
       raise TypeError(f"Expected list or tuple, got {type(inputs).__name__}")
     if not all(isinstance(t, TensorBase) for t in inputs):
@@ -187,7 +192,6 @@ class TensorBase:
     return self._impl.shape
       
   def reshape(self, new_shape):
-    print("Base Reshape called with new shape:", new_shape)
     reshaped_impl = self._impl.reshape(new_shape)
     return self.__class__(reshaped_impl)
 
@@ -254,6 +258,13 @@ class TensorBase:
   @tensor_base_op('transpose')
   def transpose(self, dim0=-1, dim1=-2): pass
   
+  def add_(self, other, *, alpha=1.0):
+    """Update in place without recording a gradient. Both shapes must match."""
+    if is_grad_enabled() and (self.requires_grad or other.requires_grad):
+      raise RuntimeError("Use no_grad for in-place updates")
+    self._impl.add_(other._impl, alpha)
+    return self
+
   def copy_(self, other):
     if isinstance(other, TensorBase):
       self._impl.copy_(other._impl)
@@ -354,8 +365,12 @@ class TensorBase:
       summed_impl = self._impl.sum(dim, keepdims)
       return self.__class__(summed_impl)
     elif isinstance(dim, (list, tuple)):
-      result = self.clone()
-      dim = list(dim)
+      if not dim:
+        return self.clone()
+      result = self
+      dim = [d + self.dim() if d < 0 else d for d in dim]
+      if len(set(dim)) != len(dim) or any(d < 0 or d >= self.dim() for d in dim):
+        raise ValueError("Invalid reduction dimensions")
       dim.sort(reverse=True)
       for d in dim:
         result = result.sum(d, keepdims=keepdims)
@@ -386,7 +401,6 @@ class TensorBase:
     Part5
   """
   def max(self, dim=None, keepdims=False):
-    print("max called with dim=", dim, "keepdims=", keepdims)
     if isinstance(dim, int):
       pass
     elif isinstance(dim, (list, tuple)):
@@ -419,7 +433,8 @@ class TensorBase:
     return self.__class__(softmax_impl)
   
   def scatter_(self, dim, index, src):
-    self = self.__class__(self._impl.scatter_(dim, index._impl, src._impl))
+    self._impl.scatter_(dim, index._impl, src._impl)
+    return self
     
   def broadcast_to(self, shape):
     if not isinstance(shape, (list, tuple)):
@@ -462,7 +477,6 @@ class TensorBase:
     return [self.__class__(impl) for impl in chunked_impls]
   
   def split(self, split: Union[int, List[int]], dim: int = 0):
-    print("split called with split=", split, "dim=", dim)
     if not isinstance(dim, int):
       raise TypeError(f"Expected int for dim, got {type(dim).__name__}")
     split_impls = cp.split(self._impl, split, dim)
@@ -512,6 +526,8 @@ def tensor_op(op_name, Function_name):
         raw_results = op(*args, **kwargs)
         
         def TensorBase2Tensor(x):
+          if type(x) is Tensor and not x.requires_grad:
+            return x
           return Tensor(x, requires_grad=False) if isinstance(x, TensorBase) else x
         
         if isinstance(raw_results, (list, tuple)):
@@ -543,8 +559,14 @@ class Tensor(TensorBase):
   # this tensor is the i-th output of grad_fn's forward. In the backward graph, it becomes input_nr of the edge.  
   output_nr: int
 
-  def __init__(self, data: TensorBase, requires_grad: bool = None) -> "Tensor":
+  def __init__(self, data, requires_grad=None, *, device="cpu", dtype=None):
+    if device != "cpu":
+      cp.check_device(device)
+    if dtype in ("int32", "int64") and isinstance(data, (int, list)):
+      data = cp.index_tensor(data, dtype)
     super().__init__(data)
+    if dtype is not None and dtype != self._impl.dtype:
+      self._impl = self._impl.cast(dtype)
     self.grad_fn = None
     self.grad = None
     self.output_nr = 0
@@ -553,10 +575,52 @@ class Tensor(TensorBase):
   # set requires_grad based on is_grad_enabled.
   # ! you must implement this method: grader lib uses this function
   def requires_grad_(self, requires_grad: bool = None):
+    if requires_grad is False:
+      self.requires_grad = False
+      return self
+    integer = self.dtype in ("int32", "int64")
     if requires_grad is None:
-      requires_grad = is_grad_enabled()
-    
+      requires_grad = is_grad_enabled() and not integer
+    if integer and requires_grad:
+      raise TypeError("Only floating-point tensors can require gradients")
     self.requires_grad = requires_grad
+    return self
+
+  @property
+  def dtype(self):
+    return self._impl.dtype
+
+  @property
+  def device(self):
+    return self._impl.device
+
+  @property
+  def nbytes(self):
+    return self._impl.nbytes
+
+  def stride(self):
+    return tuple(self._impl.stride)
+
+  def storage_offset(self):
+    return self._impl.storage_offset
+
+  def to(self, device=None, *, dtype=None):
+    if device in ("float32", "float16", "bfloat16", "int32", "int64") and dtype is None:
+      dtype, device = device, None
+    if device is not None:
+      cp.check_device(device)
+    if dtype is None or dtype == self.dtype:
+      return self
+    if self.requires_grad and is_grad_enabled() and dtype not in ("int32", "int64"):
+      from .autograd.function import Cast
+      return Cast().apply(self, dtype)
+    return Tensor(self._impl.cast(dtype), requires_grad=False)
+
+  def cpu(self):
+    return self.to("cpu")
+
+  def cuda(self):
+    return self.to("cuda")
 
   """
     Other
@@ -855,26 +919,33 @@ def broadcast(inputs: List[Tensor]) -> Tensor:
 #   Constructors
 # """
   
-def empty(shape, requires_grad: bool = False) -> Tensor:
-  return Tensor.empty(shape, requires_grad=requires_grad)
+def empty(shape, requires_grad=False, *, device="cpu", dtype="float32"):
+  return Tensor.empty(shape, requires_grad=requires_grad, device=device, dtype=dtype)
 
-def empty_like(tensor: Tensor, requires_grad: bool = False) -> Tensor:
-  return Tensor.empty(tensor.shape, requires_grad=requires_grad)
 
-def zeros(shape, requires_grad=False):
-  return Tensor.zeros(shape, requires_grad=requires_grad)
+def empty_like(tensor, requires_grad=False, *, device=None, dtype=None):
+  return empty(tensor.shape, requires_grad, device=device or tensor.device, dtype=dtype or tensor.dtype)
 
-def zeros_like(tensor: Tensor, requires_grad=False) -> Tensor:
-  return Tensor.zeros(tensor.shape, requires_grad=requires_grad)
 
-def ones(shape, requires_grad=False):
-  return Tensor.ones(shape, requires_grad=requires_grad)
+def zeros(shape, requires_grad=False, *, device="cpu", dtype="float32"):
+  return Tensor.zeros(shape, requires_grad=requires_grad, device=device, dtype=dtype)
 
-def ones_like(tensor: Tensor, requires_grad=False) -> Tensor:
-  return Tensor.ones(tensor.shape, requires_grad=requires_grad)
 
-def randn(shape, requires_grad=False):
-  return Tensor.randn(shape, requires_grad=requires_grad)
+def zeros_like(tensor, requires_grad=False, *, device=None, dtype=None):
+  return zeros(tensor.shape, requires_grad, device=device or tensor.device, dtype=dtype or tensor.dtype)
 
-def randn_like(tensor, requires_grad=False):
-  return Tensor.randn(tensor.shape, requires_grad=requires_grad)
+
+def ones(shape, requires_grad=False, *, device="cpu", dtype="float32"):
+  return Tensor.ones(shape, requires_grad=requires_grad, device=device, dtype=dtype)
+
+
+def ones_like(tensor, requires_grad=False, *, device=None, dtype=None):
+  return ones(tensor.shape, requires_grad, device=device or tensor.device, dtype=dtype or tensor.dtype)
+
+
+def randn(shape, requires_grad=False, *, device="cpu", dtype="float32"):
+  return Tensor.randn(shape, requires_grad=requires_grad, device=device, dtype=dtype)
+
+
+def randn_like(tensor, requires_grad=False, *, device=None, dtype=None):
+  return randn(tensor.shape, requires_grad, device=device or tensor.device, dtype=dtype or tensor.dtype)

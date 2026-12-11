@@ -1,17 +1,12 @@
-#include "meta.h"
-#include <cstddef>
-#include <memory>
-#include <pybind11/pybind11.h>
-#include <pybind11/stl.h>
-namespace py = pybind11;
 #include "tensor.h"
-#include <cmath>
-#include <stdexcept>
-#include <string>
+#include "cpu.h"
+#include "dispatch.h"
 #include <algorithm>
+#include <climits>
+#include <cmath>
+#include <cstring>
 #include <limits>
-
-
+#include <stdexcept>
 
 namespace at {
 
@@ -30,18 +25,24 @@ namespace at {
     return os;
   }
 
+  static void print_value(std::ostream& os, const Tensor& tensor, int index) {
+    const size_t pos = tensor.offset_at(index);
+    if (is_integer(tensor.type())) os << tensor.get_storage().read_int(pos);
+    else os << tensor.get_storage().read_float(pos);
+  }
+
   int print_tensor_data_recursive(std::ostream& os, const Tensor& tensor, int dim_index, int data_index, std::string prefix) {
     if (tensor.dim() == 0) {
       if (tensor.numel() == 0)
         os << "[]";
       else
-        os << tensor.data_at(0);
+        print_value(os, tensor, 0);
       return 0;
     }
     os << "[";
     if (dim_index == tensor.dim() - 1 || tensor.dim() == 0) {
       for (int i = 0; i < tensor.size(dim_index); ++i) {
-        os << tensor.data_at(data_index++);
+        print_value(os, tensor, data_index++);
         if (i < tensor.size(dim_index) - 1)
             os << ", ";
       }
@@ -68,16 +69,14 @@ namespace at {
     return os;
   }
 
-  /*
-    Begin your implement here !
-  */
-
   size_t compute_numel(const shape_t& shape) {
     size_t numel = 1;
     for (int dim : shape) {
       if (dim < 0) {
         throw std::runtime_error("shape dimensions must be non-negative");
       }
+      if (dim && numel > INT_MAX / static_cast<size_t>(dim))
+        throw std::overflow_error("Tensor exceeds the supported index range");
       numel *= static_cast<size_t>(dim);
     }
     return numel;
@@ -88,6 +87,9 @@ namespace at {
     int running_stride = 1;
     for (int i = static_cast<int>(shape.size()) - 1; i >= 0; --i) {
       stride[i] = running_stride;
+      if (shape[i] < 0) throw std::invalid_argument("Negative tensor extent");
+      if (shape[i] && running_stride > INT_MAX / shape[i])
+        throw std::overflow_error("Tensor stride overflow");
       running_stride *= shape[i];
     }
     return stride;
@@ -119,6 +121,8 @@ namespace at {
       } else if (dim_size < 0) {
         throw std::runtime_error("invalid shape");
       } else {
+        if (dim_size && known > INT_MAX / dim_size)
+          throw std::overflow_error("Reshape size overflow");
         known *= dim_size;
       }
     }
@@ -172,27 +176,6 @@ namespace at {
     return out_shape;
   }
 
-  shape_t reduction_input_coord(const shape_t& out_coord, int in_dim_count, int reduce_dim, int reduce_index, bool keepdims) {
-    shape_t coord(in_dim_count, 0);
-
-    if (keepdims) {
-      coord = out_coord;
-      coord[reduce_dim] = reduce_index;
-      return coord;
-    }
-
-    int out_pos = 0;
-    for (int d = 0; d < in_dim_count; ++d) {
-      if (d == reduce_dim) {
-        coord[d] = reduce_index;
-      } else {
-        coord[d] = out_coord[out_pos++];
-      }
-    }
-
-    return coord;
-  }
-
   shape_t get_index(size_t index, const shape_t& shape) {
     shape_t coord(shape.size(), 0);
 
@@ -211,7 +194,7 @@ size_t Tensor::get_offset(const shape_t& coord) const {
 
     size_t off = offset_;
     for (size_t d = 0; d < shape_.size(); ++d) {
-        if (coord[d] >= shape_[d]) {
+        if (coord[d] < 0 || coord[d] >= shape_[d]) {
             throw std::out_of_range("");
         }
         off += coord[d] * stride_[d];
@@ -224,6 +207,7 @@ size_t Tensor::get_offset(const shape_t& coord) const {
       throw std::out_of_range("offset_at: index out of range");
     }
 
+    if (is_con) return offset_ + index;
     int storage_index = offset_;
 
     if (shape_.size() == 0) return storage_index;
@@ -240,7 +224,7 @@ size_t Tensor::get_offset(const shape_t& coord) const {
   // 返回的是引用，所以后面可以直接用这个来 copy
 
   dtype& Tensor::data_at(int index) const {
-    if (storage_.data == nullptr) {
+    if (storage_.size() == 0) {
       throw std::runtime_error("access to empty tensor");
     }
     return storage_[offset_at(index)];
@@ -250,30 +234,58 @@ size_t Tensor::get_offset(const shape_t& coord) const {
     constructors and assignments
   */
   Tensor::Tensor(): shape_{}, stride_{}, offset_(0), storage_(), is_con(true), num_(0) {}
-  Tensor::Tensor(dtype value): shape_{}, stride_{}, offset_(0), storage_(), is_con(true), num_(1) {
-    storage_ = Storage(1, value);
+  Tensor::Tensor(dtype value) : Tensor(shape_t{}, value) {}
+
+  Tensor::Tensor(const shape_t& shape, DType type, Device device)
+      : shape_(shape), stride_(compute_contiguous_stride(shape)), offset_(0),
+        storage_(compute_numel(shape), type, device), num_(storage_.size()) {}
+
+  Tensor::Tensor(const shape_t& shape, dtype value) : Tensor(shape) {
+    std::fill_n(data(), num_, value);
   }
-  Tensor::Tensor(const shape_t& shape): shape_(shape), stride_(compute_contiguous_stride(shape)), offset_(0), storage_(), is_con(true), num_(compute_numel(shape)) {
-    storage_ = Storage(num_);
+
+  Tensor::Tensor(const shape_t& shape, std::function<dtype()> generator) : Tensor(shape) {
+    std::generate_n(data(), num_, generator);
   }
-  Tensor::Tensor(const shape_t& shape, dtype value): shape_(shape), stride_(compute_contiguous_stride(shape)), offset_(0), storage_(), is_con(true), num_(compute_numel(shape)) {
-    storage_ = Storage(num_, value);
+
+  Tensor::Tensor(const shape_t& shape, const vec<dtype>& values) : Tensor(shape) {
+    if (values.size() != num_) throw std::runtime_error("wrong data dim");
+    std::copy(values.begin(), values.end(), data());
   }
-  Tensor::Tensor(const shape_t& shape, std::function<dtype()> generator): shape_(shape), stride_(compute_contiguous_stride(shape)), offset_(0), storage_(), is_con(true), num_(compute_numel(shape)) {
-    storage_ = Storage(num_, generator);
-  }
-  Tensor::Tensor(const shape_t& shape, const vec<dtype>& data): shape_(shape), stride_(compute_contiguous_stride(shape)), offset_(0), storage_(), is_con(true), num_(compute_numel(shape)) {
-    if (data.size() != num_) {
-      throw std::runtime_error("wrong data dim");
+
+  Tensor Tensor::cast(DType target) const {
+    if (target == type()) return *this;
+    Tensor result(shape_, target, device());
+    for (size_t i = 0; i < num_; ++i) {
+      auto pos = offset_at(i);
+      if (is_integer(type()) && is_integer(target))
+        result.storage_.write_int(i, storage_.read_int(pos));
+      else
+        result.storage_.write_float(i, storage_.read_float(pos));
     }
-    storage_ = Storage(data);
+    return result;
   }
+
+  Tensor Tensor::as_float() const {
+    if (is_integer(type())) throw std::invalid_argument("Index tensors require an explicit floating-point cast for arithmetic");
+    return cast(DType::Float32);
+  }
+
   Tensor::Tensor(const shape_t& shape, const stride_t& stride, int offset, Storage storage): 
    shape_(shape), stride_(stride), offset_(offset), storage_(storage), is_con(true), num_(0) {
       if (stride.size() != shape.size()) {
         throw std::runtime_error("shape and stride rank mismatch");
       }
       num_ = compute_numel(shape);
+      if (offset_ < 0) throw std::invalid_argument("Negative storage offset");
+      if (num_) {
+        size_t last = offset_;
+        for (size_t d = 0; d < shape_.size(); ++d) {
+          if (stride_[d] < 0) throw std::invalid_argument("Negative stride");
+          last += size_t(shape_[d] - 1) * stride_[d];
+        }
+        if (last >= storage_.size()) throw std::out_of_range("View exceeds storage");
+      }
       is_con = is_contiguous_real();
    }
 
@@ -296,7 +308,7 @@ size_t Tensor::get_offset(const shape_t& coord) const {
     if (num_ != 1) {
       throw std::runtime_error("Invalid for non-singleton tensor");
     }
-    data_at(0) = value;
+    storage_.write_float(offset_, value);
     return *this;
   }
 
@@ -315,7 +327,7 @@ size_t Tensor::get_offset(const shape_t& coord) const {
       throw std::runtime_error("Invalid for non-singleton tensor");
     }
 
-    return (data_at(0));
+    return storage_.read_float(offset_);
   }
 
   /*
@@ -338,16 +350,17 @@ size_t Tensor::get_offset(const shape_t& coord) const {
     if (dim < 0) {
       dim += shape_.size();
     }
-    if (dim < 0 || dim >= shape_.size()) {
+    if (dim < 0 || dim >= this->dim()) {
       throw std::out_of_range("dim out of range");
     }
     return shape_[dim];
   }
 
   bool Tensor::is_contiguous_real() const {
+    if (num_ == 0) return true;
     int expected_stride = 1;
     for (int i = shape_.size() - 1; i >= 0; i--) {
-      if (stride_[i] != expected_stride) {
+      if (shape_[i] > 1 && stride_[i] != expected_stride) {
         return false;
       }
       expected_stride *= shape_[i];
@@ -369,26 +382,52 @@ size_t Tensor::get_offset(const shape_t& coord) const {
     clone, make contiguous, copy_ and scatter
   */
   Tensor Tensor::clone() const {
-    Tensor out(shape_);
-
-    for (size_t i = 0; i < num_; ++i) {
-        out.data_at(i) = data_at(i);
-    }
-
-    return out;
+    Tensor out(shape_, type(), device());
+    return out.copy_(*this);
   }
 
   Tensor Tensor::contiguous() const {
-    if (is_contiguous()) return *this;
-    return clone();
+    return is_contiguous() ? *this : clone();
   }
 
   Tensor Tensor::copy_(const Tensor& other) const {
     if (num_ != other.num_) throw std::runtime_error("mismatch numel");
-    for (int i = 0; i < num_; i++) {
-      data_at(i) = other.data_at(i);
+    if (!num_ || this == &other) return *this;
+    if (type() != other.type()) return copy_(other.cast(type()));
+    const auto bytes = element_size(type());
+    auto* dst = static_cast<unsigned char*>(storage_.host());
+    auto* src = static_cast<const unsigned char*>(other.storage_.host());
+    if (is_contiguous() && other.is_contiguous()) {
+      std::memmove(dst + offset_*bytes, src + other.offset_*bytes, num_*bytes);
+    } else if (storage_.shares(other.storage_)) {
+      return copy_(other.clone());
+    } else if (is_contiguous() && type() == DType::Float32) {
+      cpu::unary(other, *this, [](float x) { return x; });
+    } else {
+      for (size_t i = 0; i < num_; ++i)
+        std::memcpy(dst + offset_at(i)*bytes, src + other.offset_at(i)*bytes, bytes);
     }
     return *this;
+  }
+
+  void Tensor::add_(const Tensor& other, float alpha) const {
+    if (device() != other.device() || type() != other.type() || shape_ != other.shape_)
+      throw std::invalid_argument("add_ expects identical shape, device and dtype");
+    for (int i = 0; i < dim(); ++i)
+      if (size(i) > 1 && stride_[i] == 0)
+        throw std::invalid_argument("Cannot write to a broadcasted tensor");
+    if (type() != DType::Float32 || !is_contiguous() || !other.is_contiguous() ||
+        (storage_.shares(other.storage_) && offset_ != other.offset_)) {
+      copy_(*this + other * Tensor(alpha));
+      return;
+    }
+    float* dst = data();
+    const float* src = other.data();
+    constexpr size_t grain = 16384;
+    parallel_detail::parallel_for(0, (num_ + grain - 1) / grain, [&](size_t block) {
+      const auto end = std::min(num_, (block + 1) * grain);
+      for (size_t i = block * grain; i < end; ++i) dst[i] += alpha * src[i];
+    }, 2);
   }
 
   Tensor Tensor::scatter_(int dim, const Tensor& index, const Tensor& src) const {
@@ -415,14 +454,26 @@ size_t Tensor::get_offset(const shape_t& coord) const {
     for (size_t i = 0; i < src.num_; ++i) {
       shape_t coord = get_index(i, src.shape_);
 
-      int target = static_cast<int>(index.data_at(i));
-      if (target < 0 || static_cast<size_t>(target) >= shape_[dim]) {
+      const size_t pos = index.offset_at(i);
+      int64_t target;
+      if (is_integer(index.type())) {
+        target = index.storage_.read_int(pos);
+      } else {
+        const float value = index.storage_.read_float(pos);
+        if (!(value >= 0 && value < shape_[dim]) || std::trunc(value) != value)
+          throw std::runtime_error("Invalid scatter index");
+        target = static_cast<int64_t>(value);
+      }
+      if (target < 0 || target >= shape_[dim]) {
           throw std::runtime_error("index value out of bounds");
       }
 
       coord[dim] = static_cast<size_t>(target);
 
-      storage_[get_offset(coord)] = src.data_at(i);
+      if (is_integer(type()) && is_integer(src.type()))
+        storage_.write_int(get_offset(coord), src.storage_.read_int(src.offset_at(i)));
+      else
+        storage_.write_float(get_offset(coord), src.storage_.read_float(src.offset_at(i)));
     }
 
     return *this;
@@ -435,7 +486,7 @@ size_t Tensor::get_offset(const shape_t& coord) const {
 
   // Helper
 
-  size_t slice_idx(int x, size_t n) {
+  int slice_idx(int x, int n) {
       if (x < 0) {
           x += n;
       }
@@ -452,12 +503,12 @@ size_t Tensor::get_offset(const shape_t& coord) const {
   }
 
   Tensor Tensor::slice_h(const vec<slice_t>& slices) const {
-    if (slices.size() > dim() || slices.size() <= 0) {
+    if (slices.size() > shape_.size() || slices.empty()) {
       throw std::runtime_error("Invalid slice dim");
     }
     shape_t new_shape = shape_;
     size_t new_offset = offset_;
-    for (int i = 0; i < slices.size(); i++) {
+    for (size_t i = 0; i < slices.size(); i++) {
       int beg = slice_idx(slices[i].first, shape_[i]);
       int end = slice_idx(slices[i].second, shape_[i]);
       if (beg >= end) {
@@ -470,13 +521,13 @@ size_t Tensor::get_offset(const shape_t& coord) const {
   };
 
   Tensor Tensor::index_h(const veci& indices) const {
-    if (indices.size() > dim() || indices.size() == 0) {
+    if (indices.size() > shape_.size() || indices.empty()) {
       throw std::runtime_error("Invalid index dim");
     }
     shape_t new_shape = shape_t(shape_.begin() + indices.size(), shape_.end());
     stride_t new_stride = stride_t(stride_.begin() + indices.size(), stride_.end());
     size_t new_offset = offset_;
-    for (int i = 0; i < indices.size(); i++) {
+    for (size_t i = 0; i < indices.size(); i++) {
       int idx = indices[i];
       if (idx < 0) idx += shape_[i];
       if (idx < 0) {
@@ -510,6 +561,46 @@ size_t Tensor::get_offset(const shape_t& coord) const {
     operators
   */
   
+  template <class F>
+  Tensor Tensor::apply_unary_op(F op) const {
+    if (type() != DType::Float32) return as_float().apply_unary_op(op).cast(type());
+    Tensor result(shape_, type(), device());
+    cpu::unary(*this, result, op);
+    return result;
+  }
+
+  template <class F>
+  Tensor apply_unary_op(const Tensor& input, F op) {
+    return input.apply_unary_op(op);
+  }
+
+  template <class F>
+  Tensor apply_binary_op(F op, const Tensor& lhs, const Tensor& rhs) {
+    if (lhs.device() != rhs.device()) throw std::invalid_argument("Cross-device operation");
+    if (lhs.type() != DType::Float32 || rhs.type() != DType::Float32) {
+      const auto out_type = lhs.type() == rhs.type() || rhs.dim() == 0 ? lhs.type() :
+                            lhs.dim() == 0 ? rhs.type() : DType::Float32;
+      return apply_binary_op(op, lhs.as_float(), rhs.as_float()).cast(out_type);
+    }
+    if (lhs.get_shape() == rhs.get_shape()) {
+      Tensor out(lhs.get_shape(), lhs.type(), lhs.device());
+      if (lhs.is_contiguous() && rhs.is_contiguous()) {
+        cpu::flat_binary(lhs, rhs, out, op);
+        return out;
+      }
+      if (lhs.get_stride() == rhs.get_stride() && dense_permutation(lhs.get_shape(), lhs.get_stride())) {
+        cpu::flat_binary(lhs, rhs, out, op);
+        return Tensor(lhs.get_shape(), lhs.get_stride(), 0, out.get_storage());
+      }
+      cpu::binary(lhs, rhs, out, op);
+      return out;
+    }
+    const auto [a, b] = Tensor::broadcast(lhs, rhs);
+    Tensor out(a.get_shape(), a.type(), a.device());
+    cpu::binary(a, b, out, op);
+    return out;
+  }
+
   Tensor Tensor::operator-() const {
     return apply_unary_op([](dtype d) {return -d;});
   }
@@ -558,6 +649,9 @@ size_t Tensor::get_offset(const shape_t& coord) const {
     matrix multiplication
   */
   Tensor matmul(const Tensor& lhs, const Tensor& rhs) {
+    if (lhs.type() != rhs.type() || lhs.device() != rhs.device())
+      throw std::invalid_argument("Matmul expects matching device and dtype");
+    if (lhs.type() != DType::Float32) return matmul(lhs.as_float(), rhs.as_float()).cast(lhs.type());
     if (lhs.dim() == 0 || rhs.dim() == 0) {
       throw std::runtime_error("matmul expects at least 1-D tensors");
     }
@@ -612,30 +706,8 @@ size_t Tensor::get_offset(const shape_t& coord) const {
     shape_t out_shape = batch_shape;
     out_shape.push_back(n);
     out_shape.push_back(k);
-    Tensor out(out_shape, 0.0f);
-
-    size_t batch_rank = batch_shape.size();
-    parallel_detail::parallel_for(0, out.numel(), [&](size_t out_index) {
-      shape_t out_coord = get_index(out_index, out_shape);
-      shape_t batch_coord(out_coord.begin(), out_coord.begin() + batch_rank);
-      int row = out_coord[batch_rank];
-      int col = out_coord[batch_rank + 1];
-
-      dtype acc = 0;
-      for (int q = 0; q < m; ++q) {
-        shape_t lhs_coord = batch_coord;
-        lhs_coord.push_back(row);
-        lhs_coord.push_back(q);
-
-        shape_t rhs_coord = batch_coord;
-        rhs_coord.push_back(q);
-        rhs_coord.push_back(col);
-
-        acc += lhs_bc.storage_[lhs_bc.get_offset(lhs_coord)] * rhs_bc.storage_[rhs_bc.get_offset(rhs_coord)];
-      }
-
-      out.data_at(out_index) = acc;
-    });
+    Tensor out(out_shape, lhs.type(), lhs.device());
+    kernels(lhs.device()).gemm(lhs_bc, rhs_bc, out);
 
     if (lhs.dim() == 1) {
       out = out.squeeze(static_cast<int>(batch_shape.size()));
@@ -679,10 +751,15 @@ size_t Tensor::get_offset(const shape_t& coord) const {
     return apply_unary_op(tensor, [](dtype d) {return std::cos(d);});
   }
   Tensor Tensor::tanh() const {
+    if (is_contiguous() && type() == DType::Float32) {
+      Tensor out(shape_, type(), device());
+      cpu::tanh_contiguous(*this, out);
+      return out;
+    }
     return apply_unary_op([](dtype d) {return std::tanh(d);});
   }
   Tensor tanh(const Tensor& tensor) {
-    return apply_unary_op(tensor, [](dtype d) {return std::tanh(d);});
+    return tensor.tanh();
   }
 
   Tensor Tensor::clamp(dtype min, dtype max) const {
@@ -710,11 +787,13 @@ size_t Tensor::get_offset(const shape_t& coord) const {
   }
 
   Tensor Tensor::pow(dtype exponent) const {
+    if (exponent == 2.f) return apply_unary_op([](float x) { return x*x; });
+    if (exponent == 1.f) return clone();
     return apply_unary_op([exponent](dtype d) {return std::pow(d, exponent);});
   }
 
   Tensor pow(const Tensor& tensor, dtype exponent) {
-    return apply_unary_op(tensor, [exponent](dtype d) {return std::pow(d, exponent);});
+    return tensor.pow(exponent);
   }
 
   Tensor Tensor::sqrt() const {
@@ -728,20 +807,9 @@ size_t Tensor::get_offset(const shape_t& coord) const {
   Tensor Tensor::sum(int dim, bool keepdims) const {
     dim = wrap_dim(dim, this->dim());
 
-    shape_t out_shape = reduction_shape(shape_, dim, keepdims);
-    Tensor out(out_shape, 0.0f);
-
-    for (size_t i = 0; i < num_; ++i) {
-      shape_t coord = get_index(i, shape_);
-      shape_t out_coord = coord;
-      if (keepdims) {
-        out_coord[dim] = 0;
-      } else {
-        out_coord.erase(out_coord.begin() + dim);
-      }
-      out.storage_[out.get_offset(out_coord)] += data_at(i);
-    }
-
+    if (type() != DType::Float32) return as_float().sum(dim, keepdims).cast(type());
+    Tensor out(reduction_shape(shape_, dim, keepdims), type(), device());
+    kernels(device()).sum(*this, dim, out);
     return out;
   }
 
@@ -755,30 +823,13 @@ size_t Tensor::get_offset(const shape_t& coord) const {
       throw std::runtime_error("max expects non-empty reduction dim");
     }
 
-    shape_t out_shape = reduction_shape(shape_, dim, keepdims);
-    Tensor values(out_shape);
-    Tensor indices(out_shape);
-
-    for (size_t i = 0; i < values.num_; ++i) {
-      shape_t out_coord = get_index(i, out_shape);
-      shape_t coord = reduction_input_coord(out_coord, this->dim(), dim, 0, keepdims);
-
-      dtype best_value = storage_[get_offset(coord)];
-      int best_index = 0;
-
-      for (int j = 1; j < shape_[dim]; ++j) {
-        coord[dim] = j;
-        dtype value = storage_[get_offset(coord)];
-        if (value > best_value) {
-          best_value = value;
-          best_index = j;
-        }
-      }
-
-      values.data_at(i) = best_value;
-      indices.data_at(i) = static_cast<dtype>(best_index);
+    if (type() != DType::Float32) {
+      auto [values, indices] = as_float().max(dim, keepdims);
+      return {values.cast(type()), indices};
     }
-
+    shape_t out_shape = reduction_shape(shape_, dim, keepdims);
+    Tensor values(out_shape), indices(out_shape);
+    kernels(device()).maximum(*this, dim, values, indices);
     return {values, indices};
   }
 
@@ -788,10 +839,10 @@ size_t Tensor::get_offset(const shape_t& coord) const {
 
   Tensor Tensor::softmax(int dim) const {
     dim = wrap_dim(dim, this->dim());
-    Tensor max_values = max(dim, true).first;
-    Tensor shifted = *this - max_values;
-    Tensor exps = shifted.exp();
-    return exps / exps.sum(dim, true);
+    if (type() != DType::Float32) return as_float().softmax(dim).cast(type());
+    Tensor output(shape_, type(), device());
+    kernels(device()).softmax(*this, dim, output);
+    return output;
   }
   Tensor softmax(const Tensor& tensor, int dim) {
     return tensor.softmax(dim);
@@ -802,16 +853,16 @@ size_t Tensor::get_offset(const shape_t& coord) const {
   */
 
   Tensor Tensor::ones_like() const {
-    return ones(shape_);
+    return ones(shape_).cast(type());
   }
   Tensor Tensor::zeros_like() const {
-    return zeros(shape_);
+    return zeros(shape_).cast(type());
   }
   Tensor Tensor::randn_like() const {
-    return randn(shape_);
+    return randn(shape_).cast(type());
   }
   Tensor Tensor::empty_like() const {
-    return empty(shape_);
+    return Tensor(shape_, type(), device());
   }
 
   /*
@@ -820,7 +871,7 @@ size_t Tensor::get_offset(const shape_t& coord) const {
 
   // 这一部分的实现需要注意对连续性的分析，写了一个 check 函数
   Tensor Tensor::permute(veci p) const {
-    if (p.size() > dim()) throw std::runtime_error("permute: wrong dim");
+    if (p.size() > shape_.size()) throw std::runtime_error("permute: wrong dim");
     for (int& i : p) {
       if (i < 0) i += dim();
       if (i < 0 || i >= dim()) throw std::runtime_error("permute: invalid idx");
@@ -833,7 +884,7 @@ size_t Tensor::get_offset(const shape_t& coord) const {
 
     veci whole_perm;
 
-    for (int i = 0; i < p.size(); i++) {
+    for (size_t i = 0; i < p.size(); i++) {
       whole_perm.push_back(p[i]);
     }
 
@@ -868,8 +919,10 @@ size_t Tensor::get_offset(const shape_t& coord) const {
   Tensor Tensor::reshape(const shape_t& purposed_shape, bool copy) const {
     shape_t new_shape = infer_shape(purposed_shape, num_);
 
-    if (!copy && is_contiguous()) {
-      return Tensor(new_shape, compute_contiguous_stride(new_shape), offset_, storage_);
+    if (!copy) {
+      if (is_contiguous()) return Tensor(new_shape, compute_contiguous_stride(new_shape), offset_, storage_);
+      if (auto strides = view_strides(shape_, stride_, new_shape))
+        return Tensor(new_shape, *strides, offset_, storage_);
     }
 
     Tensor tmp = clone();
@@ -877,11 +930,12 @@ size_t Tensor::get_offset(const shape_t& coord) const {
   }
 
   Tensor Tensor::view(const shape_t& purposed_shape) const {
-    if (!is_contiguous()) {
-      throw std::runtime_error("view needs contiguous tensor");
-    }
-
     shape_t new_shape = infer_shape(purposed_shape, num_);
+    if (!is_contiguous()) {
+      if (auto strides = view_strides(shape_, stride_, new_shape))
+        return Tensor(new_shape, *strides, offset_, storage_);
+      throw std::runtime_error("View crosses non-contiguous axes, use reshape to copy");
+    }
     return Tensor(new_shape, compute_contiguous_stride(new_shape), offset_, storage_);
   }
 
@@ -895,7 +949,7 @@ size_t Tensor::get_offset(const shape_t& coord) const {
     if (start < 0) {
       start += dim_size;
     }
-    if (start < 0 || start > dim_size || start + length > dim_size) {
+    if (start < 0 || start > dim_size || length > dim_size - start) {
       throw std::runtime_error("narrow out of range");
     }
 
@@ -1001,18 +1055,17 @@ size_t Tensor::get_offset(const shape_t& coord) const {
           throw std::runtime_error("shape mismatch");
         }
       }
+      if (input.type() != inputs[0].type() || input.device() != inputs[0].device())
+        throw std::invalid_argument("Concatenation requires matching dtype and device");
+      if (cat_size > INT_MAX - input.shape_[dim]) throw std::overflow_error("Concatenation size overflow");
       cat_size += input.shape_[dim];
     }
     out_shape[dim] = cat_size;
 
-    Tensor out(out_shape);
+    Tensor out(out_shape, inputs[0].type(), inputs[0].device());
     int dim_offset = 0;
     for (const Tensor& input : inputs) {
-      for (size_t i = 0; i < input.num_; ++i) {
-        shape_t coord = get_index(i, input.shape_);
-        coord[dim] += dim_offset;
-        out.storage_[out.get_offset(coord)] = input.data_at(i);
-      }
+      out.narrow(dim, dim_offset, input.shape_[dim], false).copy_(input);
       dim_offset += input.shape_[dim];
     }
     return out;
@@ -1084,27 +1137,7 @@ size_t Tensor::get_offset(const shape_t& coord) const {
   }
 
   std::pair<Tensor, Tensor> Tensor::broadcast(const Tensor& lhs, const Tensor& rhs) {
-    shape_t out_shape;
-    int out_rank = std::max(lhs.dim(), rhs.dim());
-    out_shape.resize(out_rank);
-
-    for (int i = 0; i < out_rank; ++i) {
-      int lhs_dim = static_cast<int>(lhs.shape_.size()) - out_rank + i;
-      int rhs_dim = static_cast<int>(rhs.shape_.size()) - out_rank + i;
-      int lhs_size = lhs_dim < 0 ? 1 : lhs.shape_[lhs_dim];
-      int rhs_size = rhs_dim < 0 ? 1 : rhs.shape_[rhs_dim];
-
-      if (lhs_size == rhs_size) {
-        out_shape[i] = lhs_size;
-      } else if (lhs_size == 1) {
-        out_shape[i] = rhs_size;
-      } else if (rhs_size == 1) {
-        out_shape[i] = lhs_size;
-      } else {
-        throw std::runtime_error("shapes are not broadcastable");
-      }
-    }
-
+    const auto out_shape = infer_broadcast_shape(lhs.shape_, rhs.shape_);
     return {lhs.broadcast_to(out_shape), rhs.broadcast_to(out_shape)};
   }
 
@@ -1115,27 +1148,7 @@ size_t Tensor::get_offset(const shape_t& coord) const {
 
     shape_t out_shape;
     for (const Tensor& tensor : tensors) {
-      int out_rank = std::max(static_cast<int>(out_shape.size()), tensor.dim());
-      shape_t next_shape(out_rank, 1);
-
-      for (int i = 0; i < out_rank; ++i) {
-        int current_dim = static_cast<int>(out_shape.size()) - out_rank + i;
-        int tensor_dim = tensor.dim() - out_rank + i;
-        int current_size = current_dim < 0 ? 1 : out_shape[current_dim];
-        int tensor_size = tensor_dim < 0 ? 1 : tensor.shape_[tensor_dim];
-
-        if (current_size == tensor_size) {
-          next_shape[i] = current_size;
-        } else if (current_size == 1) {
-          next_shape[i] = tensor_size;
-        } else if (tensor_size == 1) {
-          next_shape[i] = current_size;
-        } else {
-          throw std::runtime_error("shapes are not broadcastable");
-        }
-      }
-
-      out_shape = next_shape;
+      out_shape = infer_broadcast_shape(out_shape, tensor.shape_);
     }
 
     vec<Tensor> outputs;
@@ -1162,14 +1175,14 @@ size_t Tensor::get_offset(const shape_t& coord) const {
     return Tensor(shape, 1.0f);
   }
   Tensor ones_like(const Tensor& ref) {
-    return ones(ref.get_shape());
+    return ref.ones_like();
   }
 
   Tensor zeros(const shape_t& shape) {
     return Tensor(shape, 0.0f);
   }
   Tensor zeros_like(const Tensor& ref) {
-    return zeros(ref.get_shape());
+    return ref.zeros_like();
   }
 
   Tensor randn(const shape_t& shape) {
@@ -1178,14 +1191,14 @@ size_t Tensor::get_offset(const shape_t& coord) const {
     });
   }
   Tensor randn_like(const Tensor& ref) {
-    return randn(ref.get_shape());
+    return ref.randn_like();
   }
 
   Tensor empty(const shape_t& shape) {
     return Tensor(shape);
   }
   Tensor empty_like(const Tensor& ref) {
-    return empty(ref.get_shape());
+    return ref.empty_like();
   }
 
   Tensor arange(dtype start, dtype end, dtype step) {
@@ -1252,6 +1265,7 @@ size_t Tensor::get_offset(const shape_t& coord) const {
     Week3 adds-on
   */
   Tensor Tensor::mean(int dim, bool keepdims) const {
+    if (type() != DType::Float32) return as_float().mean(dim, keepdims).cast(type());
     dim = wrap_dim(dim, this->dim());
     if (shape_[dim] == 0) {
       throw std::runtime_error("mean expects non-empty reduction dim");
@@ -1265,6 +1279,7 @@ size_t Tensor::get_offset(const shape_t& coord) const {
       throw std::runtime_error("var expects non-empty reduction dim");
     }
 
+    if (type() != DType::Float32) return as_float().var(dim, keepdims, unbiased).cast(type());
     Tensor mean_values = mean(dim, true);
     Tensor diff = *this - mean_values;
     Tensor variance_sum = (diff * diff).sum(dim, keepdims);
