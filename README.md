@@ -1,6 +1,14 @@
 # LiteTorch
 
-LiteTorch extends the ClownpieceTorch course framework with a C++17 tensor runtime, native autograd, CPU and CUDA kernels, and a causal Transformer trainer. The [RTX 4090 training report](docs/PHASE6.md) compares GPT-2 Small against PyTorch eager and Inductor with SDPA and fused SGD. The [CPU training report](docs/TRAINING.md) covers the Apple M5 and the autograd engine. The original course snapshot is tagged `course-final`. See the [roadmap](docs/ROADMAP.md) and [CPU results](docs/CPU_BENCHMARK.md).
+LiteTorch extends the ClownpieceTorch course framework with a C++17 tensor runtime, native autograd, CPU and CUDA kernels, and a causal Transformer trainer. The [CPU training report](docs/TRAINING.md) covers the Apple M5 and the autograd engine. The original course snapshot is tagged `course-final`. See the [roadmap](docs/ROADMAP.md) and [CPU results](docs/CPU_BENCHMARK.md).
+
+## GPT-2 Small on one RTX 4090
+
+LiteTorch trained with AdamW at **62,663 tokens/s** after warmup, compared with **59,782** for PyTorch Inductor and **40,343** for eager. Each run trained 3.072M raw-byte tokens on GPT-2 Small at batch 1 and sequence length 1,024. These are medians across three seeds with matched initial weights, samples, clipping and optimizer settings. The report separates steady training, validation, and cold and cached startup.
+
+![BF16 training throughput, validation loss and earlier SGD step timings](docs/media/phase7.svg)
+
+[Training protocol and results](docs/PHASE7.md) · [Per-seed measurements](benchmarks/results/rtx-4090-training/phase7.json) · [CUDA graph runtime](clownpiece/tensor/cuda/graph.cu)
 
 ## Build and test
 
@@ -44,9 +52,18 @@ python -m benchmarks.gpt --profile gpt2 --batch-size 1 --sequence-length 128 --o
 
 ## CUDA backend
 
+For BF16 or FP32 GPT training, `--graph-optimizer` captures forward, backward, global norm clipping and AdamW in one graph. Each launch refreshes the bias corrections. Non-finite loss or gradients suppress the update. The trainer falls back to ordinary execution for dropout, multiple microbatches or dynamic FP16 loss scaling. Use `--cuda-graph` to replay only forward and backward.
+
+After the CUDA build below, run the [matched AdamW suite](benchmarks/phase7.sh) with a local copy of [Tiny Shakespeare](https://raw.githubusercontent.com/karpathy/char-rnn/master/data/tinyshakespeare/input.txt).
+
+```sh
+bash benchmarks/phase7.sh build/shakespeare.txt build/phase7
+python -m benchmarks.pretrain_plot --summary build/phase7/summary.json --output build/phase7/phase7.svg
+```
+
 On one RTX 4090, the [Phase 6 measurements](docs/PHASE6.md) show **78.6k tokens/s** for a full BF16 GPT-2 Small SGD step at batch size 1 and sequence length 1,024, or 99.1% of PyTorch Inductor throughput. A separate 1,000-step BF16 AdamW run on raw Shakespeare bytes sustained **58.4k tokens/s** including validation.
 
-LiteTorch captures a full GPT SGD step as a CUDA Graph. Use `step = lt.cuda.GPTStep(model, precision="bfloat16", lr=3e-4)` and call `loss = step(tokens, targets)` for each training batch. Omit `lr` to run forward and backward without updating the weights. The AdamW trainer accepts `--cuda-graph` for eligible FP32 and BF16 runs.
+LiteTorch captures a full GPT SGD step as a CUDA Graph. Use `step = lt.cuda.GPTStep(model, precision="bfloat16", lr=3e-4)` and call `loss = step(tokens, targets)` for each training batch. Omit `lr` to run forward and backward without updating the weights.
 
 [Phase 5D](docs/PHASE5D.md) adds strict FP32 tiled attention and GEMM, optional TF32 and shape-based tuning. Call `lt.cuda.autotune_gemm(step)` during warmup. It performs two real training steps and caches the selected tiles and split-K counts on the current host thread. Pass `--tune` to the CUDA GPT benchmark to include these steps in its warmup budget.
 

@@ -16,7 +16,15 @@ run_training() {
     fi
     echo "Running $name"
     local cache
-    cache=$(mktemp -d "$out/cache.XXXXXXXX")
+    if [[ "$name" == warm-compile ]]; then
+        cache="$out/$(cat "$out/cache-2026.txt")"
+        test -d "$cache"
+    else
+        cache=$(mktemp -d "$out/cache.XXXXXXXX")
+        if [[ "$name" == 2026-compile ]]; then
+            basename "$cache" >"$out/cache-2026.txt"
+        fi
+    fi
     TORCHINDUCTOR_CACHE_DIR="$cache" TRITON_CACHE_DIR="$cache/triton" \
         python -m benchmarks.pretrain --data "$data" --backend "$backend" "$@" \
         --output "$out/$name.json" >"$out/$name.log" 2>&1 || { tail -25 "$out/$name.log"; return 1; }
@@ -43,3 +51,8 @@ for batch in 2 4; do
             --steps 150 --interval 150
     done
 done
+
+# New process, identical 2026 run, reuse only its compiler disk cache.
+run_training warm-compile compile --seed 2026
+
+python -m benchmarks.pretrain_report "$out" --output "$out/summary.json"
