@@ -44,7 +44,7 @@ python -m benchmarks.gpt --profile gpt2 --batch-size 1 --sequence-length 128 --o
 
 ## CUDA backend
 
-On one RTX 4090, GPT-2 Small (124M, 1 x 1,024, BF16) reached **46,276 tokens/s** per full SGD step versus **38,825** with PyTorch SDPA and fused SGD. A separate 6,000-step AdamW run on raw Shakespeare bytes sustained **40,420 tokens/s** including validation. The paired FP32 run favored PyTorch.
+On one RTX 4090, the [isolated GPT-2 Small ablation](docs/GEMM_ABLATION.md) measured 47,224 BF16 tokens/s for LiteTorch, 50,083 for PyTorch eager with SDPA and fused SGD, and 79,583 for PyTorch Inductor in reduce-overhead mode. A separate 6,000-step LiteTorch AdamW run on raw Shakespeare bytes sustained 40,420 tokens/s including validation.
 
 See the [GPT-2 and cuBLAS measurements](docs/CUDA_TRAINING.md) and the [original operator baseline](docs/CUDA_BENCHMARK.md). The backend targets SM80+ and defaults to SM89. Use a CUDA toolkit with NVCC 11.8+, cuBLAS development files, a compatible host C++ compiler, and the same Python environment for CMake and the benchmarks. The CPU and CUDA build directories both produce the in-place Python extension.
 
@@ -77,7 +77,7 @@ lt.cuda.synchronize()
 - `lt.autocast` selects the CUDA matmul and Linear dtype. The benchmark keeps FP32 parameters and updates, with FP32 accumulation for GEMM and reduced MSE. It uses the same input, initial state, loss and SGD learning rate in both frameworks. The FP16 case uses unscaled gradients.
 - `--check-only` runs numerical and memory checks. Timed runs also compare gradients and parameters after warmup and sampling. The `projection` profile uses 1,024 positions and 768 → 3,072 → 768 projections in a residual MLP. Tokens/s measures this MLP step.
 - `benchmarks` records CUDA event intervals on each framework's stream and synchronized wall times for the same calls. The event interval includes any gaps in submission. `--inner` sets calls per sample. `preallocated_gemm` alternates native and cuBLAS launches in C++ with one output buffer and at least ten launches per sample. GEMM throughput uses 2MNK per matrix. Bandwidth uses logical tensor bytes. FP32 comparisons disable TF32.
-- Regular operators dispatch to the handwritten kernels. `lt.cuda.cublas_matmul` exposes the forward-only reference explicitly.
+- Regular operators default to handwritten kernels. Scope forward and backward in `with lt.cuda.matmul_backend("cublas"):` to switch GEMMs on the current thread. See [the ablation](docs/GEMM_ABLATION.md) for hybrid and split-bias controls. `lt.cuda.cublas_matmul` exposes the forward-only reference explicitly.
 
 ## Original course materials
 
