@@ -117,7 +117,15 @@ class TrainConfig:
     eval_batches: int = 4
     initial_loss_scale: float = 32768.0
     loss_scale_growth_interval: int = 2000
+    optimizer: str = "adamw"
+    muon_lr: float = 0.006
+    muon_momentum: float = 0.95
     sequence_length: int = 0  # zero selects the full position table
+
+    def moment_keys(self, name, parameter):
+        if self.optimizer == "muon" and name.startswith("blocks.") and parameter.dim() == 2:
+            return ("momentum",)
+        return ("exp_avg", "exp_avg_sq")
 
     def __post_init__(self):
         for name in ("batch_size", "grad_accum", "eval_batches", "loss_scale_growth_interval"):
@@ -126,7 +134,9 @@ class TrainConfig:
         for name in ("seed", "eval_every", "sequence_length"):
             if type(getattr(self, name)) is not int or getattr(self, name) < 0:
                 raise ValueError(f"{name} must be a non-negative integer")
-        for name in ("lr", "weight_decay", "grad_clip"):
+        if self.optimizer not in ("muon", "adamw") or not 0 <= self.muon_momentum < 1:
+            raise ValueError("Invalid optimizer or Muon momentum")
+        for name in ("lr", "weight_decay", "grad_clip", "muon_lr"):
             value = getattr(self, name)
             if not math.isfinite(value) or value < 0:
                 raise ValueError(f"{name} must be finite and non-negative")
@@ -174,10 +184,12 @@ class Trainer:
         dataset.validate_length(self.sequence_length)
         self.model = GPT(model_config, seed=config.seed, device=device)
         # The optional AdamW tail assumes a single FP32/BF16 microbatch.
-        self.graph_optimizer = graph_optimizer
+        self.graph_optimizer = graph_optimizer or config.optimizer == "muon"
         self.graph_step = (lt.cuda.GPTStep(self.model, precision=config.dtype)
-                           if (cuda_graph or graph_optimizer) and device.startswith("cuda:") and config.grad_accum == 1
+                           if (cuda_graph or self.graph_optimizer) and device.startswith("cuda:") and config.grad_accum == 1
                            and not model_config.dropout and config.dtype != lt.float16 else None)
+        if config.optimizer == "muon" and self.graph_step is None:
+            raise ValueError("Muon training requires CUDA, one microbatch, no dropout and FP32 or BF16")
         self.config = config
         self.dataset = dataset
         self.device = device
@@ -373,7 +385,7 @@ class Trainer:
                         if tensor is not None:
                             _write_tensor(archive, f"model/{name}", tensor)
                     for name in steps:
-                        for moment in ("exp_avg", "exp_avg_sq"):
+                        for moment in self.config.moment_keys(name, self._parameters[name]):
                             _write_tensor(archive, f"adam/{moment}/{name}",
                                           state[self._parameters[name].param_id][moment])
                 stream.flush()
@@ -413,7 +425,7 @@ class Trainer:
                 entries.update(f"model/{name}" for name, tensor in model_targets.items()
                                if tensor is not None)
                 entries.update(f"adam/{moment}/{name}" for name in adam_steps
-                               for moment in ("exp_avg", "exp_avg_sq"))
+                               for moment in self.config.moment_keys(name, self._parameters[name]))
                 # Earlier checkpoints included the deterministic causal mask.
                 if "model/_causal_mask" in archive.namelist():
                     entries.add("model/_causal_mask")
@@ -439,7 +451,7 @@ class Trainer:
                         **{
                             moment: _read_tensor(archive, f"adam/{moment}/{name}", parameter)
                             .to(self.device, non_blocking=True)
-                            for moment in ("exp_avg", "exp_avg_sq")
+                            for moment in self.config.moment_keys(name, self._parameters[name])
                         },
                     }
         except (BadZipFile, KeyError, OverflowError, TypeError, AttributeError, EOFError) as exc:

@@ -110,7 +110,10 @@ def run(args):
     length = args.length or model.block_size
     if length > model.block_size:
         raise ValueError("sequence length exceeds the position table")
-    cfg = TrainConfig(batch_size=args.batch, sequence_length=length, seed=args.seed, lr=1e-4,
+    optimizer = getattr(args, "optimizer", "adamw")
+    if optimizer == "muon" and (not cuda or args.backend != "lt-full"):
+        raise ValueError("Muon benchmark requires the lt-full CUDA backend")
+    cfg = TrainConfig(optimizer=optimizer, muon_lr=getattr(args, "muon_lr", 0.006), batch_size=args.batch, sequence_length=length, seed=args.seed, lr=getattr(args, "lr", 1e-4),
                       dtype=lt.bfloat16 if cuda else lt.float32, eval_every=args.interval,
                       eval_batches=args.windows)
     raw = args.data.read_bytes()
@@ -182,6 +185,9 @@ def main():
     parser.add_argument("--data", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--backend", choices=["lt", "lt-graph", "lt-full", "eager", "compile"], required=True)
+    parser.add_argument("--optimizer", choices=["adamw", "muon"], default="adamw")
+    parser.add_argument("--lr", type=float, default=1e-4, help="AdamW learning rate (also used for Muon auxiliary parameters)")
+    parser.add_argument("--muon-lr", type=float, default=0.006)
     parser.add_argument("--profile", choices=["tiny", "mini", "gpt2"], default="gpt2")
     parser.add_argument("--device", choices=["cpu", "cuda"], default="cuda")
     parser.add_argument("--seed", type=int, default=2026)

@@ -199,9 +199,10 @@ def test_full_adamw_replay(dtype, clip, tmp_path):
     assert (stats["replays"], stats["captures"], stats["fallbacks"]) == (6, 2, 1)
 
 
-def test_full_adamw_nonfinite_is_atomic():
+@pytest.mark.parametrize("optimizer", ["adamw", "muon"])
+def test_full_optimizer_nonfinite_is_atomic(optimizer):
     cfg = config()
-    a = Trainer(cfg, TrainConfig(batch_size=1), TokenDataset.synthetic(cfg),
+    a = Trainer(cfg, TrainConfig(batch_size=1, optimizer=optimizer), TokenDataset.synthetic(cfg),
                 device="cuda", graph_optimizer=True)
     a.train_step()
     p = a.model.ln_f.weight
@@ -210,7 +211,7 @@ def test_full_adamw_nonfinite_is_atomic():
         p.copy_(lt.from_numpy(np.full_like(clean, np.nan), device="cuda"))
     observed = list(a.model.parameters())
     for m in a._optimizer.state.values():
-        observed.extend([m["exp_avg"], m["exp_avg_sq"]])
+        observed.extend(t for key, t in m.items() if key != "step")
     before = [(t.numpy().copy(), t._impl.version) for t in observed]
     with pytest.raises(FloatingPointError):
         a.train_step()
@@ -221,3 +222,50 @@ def test_full_adamw_nonfinite_is_atomic():
     with lt.no_grad():
         p.copy_(lt.from_numpy(clean, device="cuda"))
     assert a.train_step().step == 2
+
+
+def test_muon_matrix_direction_and_resume(tmp_path):
+    import torch
+
+    cfg = config()
+    data = TokenDataset.synthetic(cfg)
+    train = TrainConfig(optimizer="muon", dtype=lt.bfloat16, batch_size=1, grad_clip=.05)
+    trainer = Trainer(cfg, train, data, device="cuda")
+    # The FP32 velocity retained on step one equals (1-beta)*g_clipped.
+    # Reconstruct its Nesterov update independently, including BF16 GEMM rounding.
+    projections = [p for name, p in trainer.model.named_parameters()
+                   if name.startswith("blocks.") and p.dim() == 2]
+    assert len(projections) == 4 * cfg.n_layer
+    before = [p.numpy().copy() for p in projections]
+    from dataclasses import replace
+    adam = Trainer(cfg, replace(train, optimizer="adamw"), data, device="cuda", graph_optimizer=True)
+    adam.train_step()
+    trainer.train_step()
+    ref = [adam._optimizer.state[p.param_id]["exp_avg"].numpy()
+           for name, p in adam.model.named_parameters() if name.startswith("blocks.") and p.dim() == 2]
+    for p, old, first in zip(projections, before, ref):
+        state = trainer._optimizer.state[p.param_id]
+        assert set(state) == {"momentum", "step"}
+        v = state["momentum"].numpy()
+        np.testing.assert_allclose(v / (1 - train.muon_momentum), first / (1 - train.beta1),
+                                   rtol=2e-6, atol=1e-10)
+        x = (torch.from_numpy(v) * (1 + train.muon_momentum)).bfloat16().float()
+        x = (x / (x.norm() + 1e-7)).bfloat16().float()
+        tall = x.shape[0] > x.shape[1]
+        if tall:
+            x = x.T
+        for _ in range(5):
+            gram = (x @ x.T).bfloat16().float()
+            poly = (2.0315 * (gram @ gram).bfloat16().float() - 4.775 * gram).bfloat16().float()
+            x = (3.4445 * x + (poly @ x).bfloat16().float()).bfloat16().float()
+        direction = (x.T if tall else x).numpy() * max(1, old.shape[0] / old.shape[1]) ** .5
+        observed = (old * (1 - train.muon_lr * train.weight_decay) - p.numpy()) / train.muon_lr
+        assert np.linalg.norm(observed - direction) < .045 * np.linalg.norm(direction)
+    path = tmp_path / "muon.zip"
+    trainer.save_checkpoint(path)
+    expected = trainer.train_step()
+    weights = [p.numpy().copy() for p in projections]
+    trainer.load_checkpoint(path)
+    assert trainer.train_step().loss == expected.loss
+    for p, w in zip(projections, weights):
+        np.testing.assert_array_equal(p.numpy(), w)

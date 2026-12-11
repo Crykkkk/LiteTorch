@@ -25,7 +25,7 @@ if(LT_WITH_CUDA)
     find_package(CUDAToolkit 11.8 REQUIRED)
     target_sources(litetorch_core PRIVATE
         ${core}/cuda/runtime.cu ${core}/cuda/graph.cu ${core}/cuda/pointwise.cu ${core}/cuda/reduce.cu
-        ${core}/cuda/gemm.cu ${core}/cuda/training.cu ${core}/cuda/indexing.cu
+        ${core}/cuda/gemm.cu ${core}/cuda/muon.cu ${core}/cuda/training.cu ${core}/cuda/indexing.cu
         ${core}/cuda/flash.cu ${core}/cuda/flash_fp32.cu ${core}/cuda/fused.cu)
     target_compile_definitions(litetorch_core PUBLIC LT_WITH_CUDA)
     set_target_properties(litetorch_core PROPERTIES CUDA_STANDARD 17 CUDA_STANDARD_REQUIRED ON

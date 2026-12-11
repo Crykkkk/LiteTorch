@@ -73,7 +73,9 @@ struct Arena final : Allocator {
 };
 
 struct Adam {
-    std::vector<Tensor> first, second;
+    std::vector<Tensor> first;
+    std::vector<std::optional<Tensor>> second;  // absent for Muon projection weights
+    double muon_lr, momentum;
     double lr, beta1, beta2, decay, clip;
     Tensor control;  // loss, global norm, clip factor, two bias corrections
 };
@@ -100,7 +102,10 @@ void record_update(const Adam& a, const std::vector<Tensor>& weights, const std:
     std::vector<Tensor> grads;
     for (size_t i = 0; i < weights.size(); ++i) {
         const auto& w = weights[i];
-        for (auto* t : {&w, &outputs[i + 1], &a.first[i], &a.second[i]}) {
+        if (!a.second[i] && (w.dim() != 2 || !w.numel()))
+            throw std::invalid_argument("Muon requires a nonempty matrix");
+        for (const Tensor* t : {&w, &outputs[i + 1], &a.first[i], a.second[i] ? &*a.second[i] : nullptr}) {
+            if (!t) continue;
             const bool compact = t == &outputs[i + 1] && t->type() == DType::BFloat16;
             if (t->device() != w.device() || (!compact && t->type() != DType::Float32) || !t->is_contiguous() ||
                 t->get_shape() != w.get_shape() || !unique.insert(t->get_storage().raw()).second)
@@ -114,7 +119,11 @@ void record_update(const Adam& a, const std::vector<Tensor>& weights, const std:
     check_launch("AdamW gradient clipping");
     for (size_t i = 0; i < weights.size(); ++i) {
         const auto& w = weights[i];
-        adamw(w, grads[i], a.first[i], a.second[i],
+        if (!a.second[i]) {
+            muon(w, grads[i], a.first[i], a.control, a.muon_lr, a.momentum, a.decay);
+            continue;
+        }
+        adamw(w, grads[i], a.first[i], *a.second[i],
               {float(a.beta1), float(a.beta2), float(1 - a.beta1), float(1 - a.beta2),
                0, 0, 1.e-8f, float(a.lr), w.dim() >= 2 ? float(1 - a.lr * a.decay) : 1.f, 1.f},
               &a.control);
@@ -139,10 +148,11 @@ void check_device(Device d) {
 
 }  // namespace
 
-void capture_adamw(const std::vector<Tensor>& first, const std::vector<Tensor>& second,
-                   double lr, double beta1, double beta2, double decay, double clip) {
+void capture_adamw(const std::vector<Tensor>& first, const std::vector<std::optional<Tensor>>& second,
+                   double lr, double beta1, double beta2, double decay, double clip,
+                   double muon_lr, double momentum) {
     if (!current || current->adam || current->lr) throw std::logic_error("Unexpected AdamW capture");
-    current->adam.emplace(Adam{first, second, lr, beta1, beta2, decay, clip, current->control});
+    current->adam.emplace(Adam{first, second, muon_lr, momentum, lr, beta1, beta2, decay, clip, current->control});
 }
 
 Allocator* recording_allocator(Device d) {
@@ -313,9 +323,11 @@ std::pair<float, float> StepGraph::replay(const Tensor& x, const Tensor& y, int6
     check(cudaMemcpyAsync(metrics, ptr<float>(a.control), sizeof(metrics), cudaMemcpyDeviceToHost, queue),
           "read AdamW metrics");
     check(cudaStreamSynchronize(queue), "finish AdamW step");
-    if (std::isfinite(metrics[0]) && std::isfinite(metrics[1]))
-        for (const auto* tensors : {&std::as_const(s.weights), &a.first, &a.second})
+    if (std::isfinite(metrics[0]) && std::isfinite(metrics[1])) {
+        for (const auto* tensors : {&std::as_const(s.weights), &a.first})
             for (const auto& t : *tensors) t.get_storage().mark_written();
+        for (const auto& v : a.second) if (v) v->get_storage().mark_written();
+    }
     return {metrics[0], metrics[1]};
 }
 

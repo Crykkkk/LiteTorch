@@ -19,8 +19,9 @@ void* recording_stream(Device device);
 
 // The trainer binds persistent FP32 moments once. The bias corrections are
 // refreshed at launch, including after an eager fallback or checkpoint load.
-void capture_adamw(const std::vector<Tensor>& first, const std::vector<Tensor>& second,
-                   double lr, double beta1, double beta2, double decay, double clip);
+void capture_adamw(const std::vector<Tensor>& first, const std::vector<std::optional<Tensor>>& second,
+                   double lr, double beta1, double beta2, double decay, double clip,
+                   double muon_lr, double momentum);
 
 class StepGraph {
     struct State;

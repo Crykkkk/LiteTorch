@@ -1,4 +1,4 @@
-"""Single-slot GPT training graph with optional SGD or Trainer-owned AdamW."""
+"""Single-slot GPT training graph with SGD or Trainer-owned AdamW/Muon."""
 from threading import Lock
 from time import perf_counter
 import math
@@ -71,19 +71,22 @@ class GPTStep:
         moments = []
         if adam:
             optimizer, cfg = adam
+            names = {p.param_id: name for name, p in model.named_parameters()}
             for p in params:
                 state = optimizer.state.get(p.param_id)
                 if state is None:
-                    state = dict(step=0, exp_avg=zeros_like(p), exp_avg_sq=zeros_like(p))
+                    state = {key: zeros_like(p) for key in cfg.moment_keys(names[p.param_id], p)}
+                    state["step"] = 0
                 moments.append(state)
             if any(m["step"] != moments[0]["step"] for m in moments):
                 raise RuntimeError("Inconsistent AdamW step counters")
 
         def record():
             if adam:
-                cp._capture_adamw([s["exp_avg"]._impl for s in moments],
-                                  [s["exp_avg_sq"]._impl for s in moments],
-                                  cfg.lr, cfg.beta1, cfg.beta2, cfg.weight_decay, cfg.grad_clip)
+                cp._capture_adamw([s["momentum" if "momentum" in s else "exp_avg"]._impl for s in moments],
+                                  [s["exp_avg_sq"]._impl if "exp_avg_sq" in s else None for s in moments],
+                                  cfg.lr, cfg.beta1, cfg.beta2, cfg.weight_decay, cfg.grad_clip,
+                                  cfg.muon_lr, cfg.muon_momentum)
             loss = self._backward(x, y)
             outputs.extend([loss, *(p.grad for p in params)])
             return [t._impl for t in outputs]
@@ -126,14 +129,19 @@ class GPTStep:
                         and tokens.is_cuda and tokens.dtype in ("int32", "int64")
                         and targets.dtype in ("int32", "int64") and all(p.requires_grad for p in params))
             if not eligible or (self._graph and (changed or key != self._key)):
-                self.fallbacks += 1
-                loss = self._backward(tokens, targets)
-                if self.lr is not None:
-                    with no_grad():
-                        for p in params:
-                            if p.grad is not None:
-                                p.add_(p.grad, alpha=-self.lr)
-                return loss
+                if adam and adam[1].optimizer == "muon":
+                    if not eligible:
+                        raise RuntimeError("Muon requires an eligible fixed-shape training graph")
+                    self._graph = None  # recapture changed storage or model state
+                else:
+                    self.fallbacks += 1
+                    loss = self._backward(tokens, targets)
+                    if self.lr is not None:
+                        with no_grad():
+                            for p in params:
+                                if p.grad is not None:
+                                    p.add_(p.grad, alpha=-self.lr)
+                    return loss
 
             if not self._graph:
                 self._capture(tokens, params, adam)

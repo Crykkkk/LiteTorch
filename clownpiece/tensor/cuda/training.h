@@ -12,6 +12,9 @@ void cross_entropy_backward(const Tensor& x, const Tensor& ids, const Tensor& st
                             const Tensor& grad, Tensor& dx);
 Tensor squared_norm(const std::vector<Tensor>& gradients, float scale);
 
+void muon(const Tensor& p, const Tensor& g, const Tensor& velocity, const Tensor& control,
+          float lr, float momentum, float decay);
+
 struct AdamWOptions {
     float beta1, beta2, alpha1, alpha2, correction1, correction2, eps, lr, decay, grad_scale;
 };
