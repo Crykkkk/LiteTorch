@@ -44,6 +44,31 @@ Tensor projection_dw(const Tensor& x, const Tensor& dy) {
     return matmul(matrix(dy).transpose(0, 1), matrix(x));
 }
 
+// The dense attention case only needs a row dot product and one output
+// pass. Avoid two full batch x heads x sequence x sequence temporaries.
+Tensor softmax_grad_rows(const Tensor& y, const Tensor& grad) {
+    Tensor dx = y.empty_like();
+    if (!y.numel()) return dx;
+    const int width = y.size(-1);
+    const float* prob = y.data();
+    const float* upstream = grad.data();
+    float* output = dx.data();
+    parallel_detail::parallel_for(0, y.numel() / width, [&](size_t row) {
+        const float* p = prob + row * width;
+        const float* g = upstream + row * width;
+        float* dst = output + row * width;
+        float sums[8] = {};
+        int i = 0;
+        for (; i <= width-8; i += 8)
+            for (int j = 0; j < 8; ++j) sums[j] += p[i+j] * g[i+j];
+        float dot = 0;
+        for (auto value : sums) dot += value;
+        for (; i < width; ++i) dot += p[i] * g[i];
+        for (i = 0; i < width; ++i) dst[i] = p[i] * (g[i]-dot);
+    }, std::max(2, 32768 / width));
+    return dx;
+}
+
 Grads matmul_backward(const Rule& r, const Tensor& grad) {
     const auto& left = r.inputs[0];
     const auto& right = r.inputs[1];
@@ -266,6 +291,9 @@ Grads Rule::backward(const Tensor& grad) const {
             }
 #endif
             if (op == Op::Tanh) result[0] = grad * (Tensor(1.f) - y.pow(2));
+            else if (dims[0] == y.dim() - 1 && y.type() == DType::Float32 &&
+                     y.is_contiguous() && grad.is_contiguous())
+                result[0] = softmax_grad_rows(y, grad);
             else result[0] = y * (grad - (grad * y).sum(dims[0], true));
             break;
         }

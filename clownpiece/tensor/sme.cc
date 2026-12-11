@@ -134,12 +134,16 @@ bool try_sme(const Tensor& a, const Tensor& b, Tensor& output) {
   const int d = a.dim() - 2;
   int row_stride = as[d];
   // Flatten contiguous batches only when every batch shares its weight.
-  if (output.numel() / m / n > 1) {
-    if (!a.is_contiguous()) return false;
+  int batches = output.numel() / m / n;
+  if (batches > 1 && a.is_contiguous()) {
+    bool shared = true;
     for (int i = 0; i < d; ++i)
-      if (a.size(i) > 1 && bs[i] != 0) return false;
-    m = output.numel() / n;
-    row_stride = k;
+      if (a.size(i) > 1 && bs[i] != 0) shared = false;
+    if (shared) {
+      m = output.numel() / n;
+      row_stride = k;
+      batches = 1;
+    }
   }
   if (m < 16 || n < 16 || k < 16) return false;
   // The tied vocabulary projection has a very deep dX and a very tall dW.
@@ -149,27 +153,37 @@ bool try_sme(const Tensor& a, const Tensor& b, Tensor& output) {
   const int pack_m = std::min(2048, (1 << 20) / (pack_k * panel) * panel);
   const size_t col_blocks = (size_t(n) + panel - 1) / panel;
   Storage left(size_t((std::min(pack_m, m) + panel - 1) / panel) * panel * pack_k);
-  const float* x = a.data();
-  const float* y = b.data();
-  float* z = output.data();
   float* packed = left.floats();
-  for (int row0 = 0; row0 < m; row0 += pack_m) {
-    const int rows = std::min(pack_m, m - row0);
-    const size_t row_blocks = (rows + panel - 1) / panel;
-    for (int p = 0; p < k; p += pack_k) {
-      const int depth = std::min(pack_k, k - p);
-      parallel_detail::parallel_for(0, row_blocks, [&](size_t i) {
-        const int row = i * panel;
-        pack_panel(packed + size_t(row)*depth, x + (row0+row)*row_stride + p*as[d+1],
-                   std::min(panel, rows-row), depth, row_stride, as[d+1]);
-      }, 8);
-      parallel_detail::parallel_for(0, col_blocks, [&](size_t j) {
-        const int col = j * panel;
-        const int cols = std::min(panel, n-col);
-        Storage right(size_t(panel)*depth);
-        pack_panel(right.floats(), y + col*bs[d+1] + p*bs[d], cols, depth, bs[d+1], bs[d]);
-        multiply_column(packed, right.floats(), z + row0*n + col, rows, cols, depth, n, p != 0);
-      }, 2);
+  // Attention heads have independent, often interleaved Q/K/V matrices.
+  // Resolve the broadcast strides once per head and reuse the packed workspace.
+  for (int batch = 0; batch < batches; ++batch) {
+    const float* x = a.data();
+    const float* y = b.data();
+    float* z = output.data() + size_t(batch) * m * n;
+    for (int axis = d-1, index = batch; index && axis >= 0; --axis) {
+      const int coordinate = index % a.size(axis);
+      index /= a.size(axis);
+      x += coordinate * as[axis];
+      y += coordinate * bs[axis];
+    }
+    for (int row0 = 0; row0 < m; row0 += pack_m) {
+      const int rows = std::min(pack_m, m - row0);
+      const size_t row_blocks = (rows + panel - 1) / panel;
+      for (int p = 0; p < k; p += pack_k) {
+        const int depth = std::min(pack_k, k - p);
+        parallel_detail::parallel_for(0, row_blocks, [&](size_t i) {
+          const int row = i * panel;
+          pack_panel(packed + size_t(row)*depth, x + (row0+row)*row_stride + p*as[d+1],
+                     std::min(panel, rows-row), depth, row_stride, as[d+1]);
+        }, 8);
+        parallel_detail::parallel_for(0, col_blocks, [&](size_t j) {
+          const int col = j * panel;
+          const int cols = std::min(panel, n-col);
+          Storage right(size_t(panel)*depth);
+          pack_panel(right.floats(), y + col*bs[d+1] + p*bs[d], cols, depth, bs[d+1], bs[d]);
+          multiply_column(packed, right.floats(), z + row0*n + col, rows, cols, depth, n, p != 0);
+        }, 2);
+      }
     }
   }
   return true;

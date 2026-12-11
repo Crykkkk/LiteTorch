@@ -243,3 +243,22 @@ def test_deep_retained_chain_destruction_is_iterative():
     y.backward()
     assert x.grad.item() == 1
     del y
+
+
+@pytest.mark.parametrize("broadcast", [False, True])
+def test_strided_multihead_attention_matches_torch(broadcast):
+    rng = np.random.default_rng(221)
+    arrays = [rng.standard_normal(shape, dtype=np.float32)
+              for shape in ((2, 67, 3, 32), (1 if broadcast else 2, 59, 3, 32))]
+    x, y = [lt.from_numpy(a, requires_grad=True) for a in arrays]
+    tx, ty = [torch.tensor(a, requires_grad=True) for a in arrays]
+
+    def attention(q, k):
+        return ((q.transpose(1, 2) @ k.transpose(1, 2).transpose(-2, -1)) * 0.125).softmax(-1)
+
+    pred, ref = attention(x, y), attention(tx, ty)
+    seed = rng.standard_normal(pred.shape, dtype=np.float32)
+    pred.backward(lt.from_numpy(seed), retain_graph=False)
+    ref.backward(torch.from_numpy(seed))
+    for a, b in [(pred, ref), (x.grad, tx.grad), (y.grad, ty.grad)]:
+        np.testing.assert_allclose(a.numpy(), b.detach().numpy(), atol=3e-6, rtol=1e-5)
