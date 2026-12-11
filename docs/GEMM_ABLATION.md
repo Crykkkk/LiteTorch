@@ -1,5 +1,7 @@
 # GPT-2 Small 三精度 GEMM 消融
 
+> 本文保留 Phase 4 基线。当前手写矩乘、分块注意力与词表损失的实测见 [Phase 5](PHASE5.md)。
+
 单张 RTX 4090，SM89，CUDA 13.2，PyTorch 2.15.0。一次只运行一个框架和一种配置。BF16 手写版达到 47,224 tokens/s，PyTorch eager 为 50,083，Inductor reduce-overhead 为 79,583。[上一轮配对实验](CUDA_TRAINING.md)在同一进程内轮流运行，并关闭 PyTorch AMP 权重缓存。改成独立进程、启用缓存后 BF16 排名反转。两个条件一起变化，无法给缓存单独归因。
 
 ## 完整训练步

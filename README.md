@@ -44,7 +44,7 @@ python -m benchmarks.gpt --profile gpt2 --batch-size 1 --sequence-length 128 --o
 
 ## CUDA backend
 
-On one RTX 4090, the [isolated GPT-2 Small ablation](docs/GEMM_ABLATION.md) measured 47,224 BF16 tokens/s for LiteTorch, 50,083 for PyTorch eager with SDPA and fused SGD, and 79,583 for PyTorch Inductor in reduce-overhead mode. A separate 6,000-step LiteTorch AdamW run on raw Shakespeare bytes sustained 40,420 tokens/s including validation.
+On one RTX 4090, the [Phase 5 measurements](docs/PHASE5.md) put the handwritten BF16 GPT-2 Small training step at 64.4k tokens/s, compared with 50.4k for PyTorch eager with SDPA and fused SGD and 79.5k for Inductor in reduce-overhead mode. A separate 1,000-step AdamW run on raw Shakespeare bytes sustained 53.1k tokens/s including validation. See the [earlier ablation](docs/GEMM_ABLATION.md) for the previous kernels.
 
 See the [GPT-2 and cuBLAS measurements](docs/CUDA_TRAINING.md) and the [original operator baseline](docs/CUDA_BENCHMARK.md). The backend targets SM80+ and defaults to SM89. Use a CUDA toolkit with NVCC 11.8+, cuBLAS development files, a compatible host C++ compiler, and the same Python environment for CMake and the benchmarks. The CPU and CUDA build directories both produce the in-place Python extension.
 
