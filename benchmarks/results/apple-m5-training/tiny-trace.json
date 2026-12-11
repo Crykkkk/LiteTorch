@@ -1,0 +1,1175 @@
+{
+  "metadata": {
+    "timestamp": "2026-12-11T09:16:34.859674+00:00",
+    "revision": "aace42ce19f50dee7539f6014b97a5e951a9ca23",
+    "dirty": false,
+    "profile": "tiny",
+    "model": {
+      "vocab_size": 256,
+      "block_size": 128,
+      "n_layer": 2,
+      "n_head": 4,
+      "n_embd": 128,
+      "dropout": 0.0
+    },
+    "device": "cpu",
+    "precision": "float32",
+    "device_name": "Apple M5",
+    "platform": "macOS-26.5.2-arm64-arm-64bit",
+    "python": "3.12.16",
+    "torch": "2.15.0",
+    "build": {
+      "threads": 1,
+      "backend": "seq",
+      "compiler": "Apple LLVM 21.0.0 (clang-2100.1.1.101)",
+      "cuda": false,
+      "assertions": false,
+      "sme": true,
+      "neon": true
+    },
+    "seed": 2026,
+    "lr": 0.01,
+    "batch_size": 2,
+    "sequence_length": 64,
+    "warmup": 5,
+    "repeats": 21,
+    "optimizer": "sgd",
+    "torch_threads": 1,
+    "native_autograd": true,
+    "replay": false
+  },
+  "backward": {
+    "total_us": 2143.292,
+    "setup_us": 34.958,
+    "nodes": 94,
+    "leaves": [
+      14,
+      15,
+      16,
+      22,
+      23,
+      27,
+      28,
+      33,
+      34,
+      37,
+      38,
+      42,
+      43,
+      46,
+      47,
+      48,
+      51,
+      52,
+      56,
+      57,
+      78,
+      79,
+      84,
+      85,
+      89,
+      90,
+      92,
+      93
+    ],
+    "additions": 6,
+    "in_place": 6,
+    "indexed_accumulations": 1,
+    "events": [
+      {
+        "us": 2.041,
+        "id": 0,
+        "op": "Div",
+        "native": true,
+        "saved_bytes": 4,
+        "shape": [],
+        "device": "cpu",
+        "next": [
+          1
+        ]
+      },
+      {
+        "us": 2.25,
+        "id": 1,
+        "op": "Sum",
+        "native": true,
+        "saved_bytes": 0,
+        "shape": [],
+        "device": "cpu",
+        "next": [
+          2
+        ]
+      },
+      {
+        "us": 2.041,
+        "id": 2,
+        "op": "Sub",
+        "native": true,
+        "saved_bytes": 0,
+        "shape": [
+          128
+        ],
+        "device": "cpu",
+        "next": [
+          3,
+          4
+        ]
+      },
+      {
+        "us": 1.417,
+        "id": 3,
+        "op": "Log",
+        "native": true,
+        "saved_bytes": 512,
+        "shape": [
+          128
+        ],
+        "device": "cpu",
+        "next": [
+          5
+        ]
+      },
+      {
+        "us": 0.541,
+        "id": 4,
+        "op": "Squeeze",
+        "native": true,
+        "saved_bytes": 0,
+        "shape": [
+          128
+        ],
+        "device": "cpu",
+        "next": [
+          6
+        ]
+      },
+      {
+        "us": 0.917,
+        "id": 5,
+        "op": "Sum",
+        "native": true,
+        "saved_bytes": 0,
+        "shape": [
+          128
+        ],
+        "device": "cpu",
+        "next": [
+          7
+        ]
+      },
+      {
+        "us": 4.792,
+        "id": 6,
+        "op": "IndexedRead",
+        "native": true,
+        "saved_bytes": 512,
+        "shape": [
+          128,
+          1
+        ],
+        "device": "cpu",
+        "next": [
+          8
+        ]
+      },
+      {
+        "us": 24.208,
+        "id": 7,
+        "op": "Exp",
+        "native": true,
+        "saved_bytes": 131072,
+        "shape": [
+          128,
+          256
+        ],
+        "device": "cpu",
+        "next": [
+          8
+        ]
+      },
+      {
+        "us": 0.667,
+        "id": 8,
+        "op": "Sub",
+        "native": true,
+        "saved_bytes": 0,
+        "shape": [
+          128,
+          256
+        ],
+        "device": "cpu",
+        "next": [
+          9
+        ]
+      },
+      {
+        "us": 0.583,
+        "id": 9,
+        "op": "Reshape",
+        "native": true,
+        "saved_bytes": 0,
+        "shape": [
+          128,
+          256
+        ],
+        "device": "cpu",
+        "next": [
+          10
+        ]
+      },
+      {
+        "us": 60.542,
+        "id": 10,
+        "op": "MatMul",
+        "native": true,
+        "saved_bytes": 196608,
+        "shape": [
+          2,
+          64,
+          256
+        ],
+        "device": "cpu",
+        "next": [
+          11,
+          12
+        ]
+      },
+      {
+        "us": 39.083,
+        "id": 11,
+        "op": "LayerNorm",
+        "native": true,
+        "saved_bytes": 67072,
+        "shape": [
+          2,
+          64,
+          128
+        ],
+        "device": "cpu",
+        "next": [
+          13,
+          14,
+          15
+        ]
+      },
+      {
+        "us": 0.583,
+        "id": 12,
+        "op": "Transpose",
+        "native": true,
+        "saved_bytes": 0,
+        "shape": [
+          128,
+          256
+        ],
+        "device": "cpu",
+        "next": [
+          16
+        ]
+      },
+      {
+        "us": 1.417,
+        "id": 13,
+        "op": "Add",
+        "native": true,
+        "saved_bytes": 0,
+        "shape": [
+          2,
+          64,
+          128
+        ],
+        "device": "cpu",
+        "next": [
+          17,
+          18
+        ]
+      },
+      {
+        "us": 144.875,
+        "id": 18,
+        "op": "Linear",
+        "native": true,
+        "saved_bytes": 524288,
+        "shape": [
+          2,
+          64,
+          128
+        ],
+        "device": "cpu",
+        "next": [
+          21,
+          22,
+          23
+        ]
+      },
+      {
+        "us": 90.958,
+        "id": 21,
+        "op": "GELU",
+        "native": true,
+        "saved_bytes": 524288,
+        "shape": [
+          2,
+          64,
+          512
+        ],
+        "device": "cpu",
+        "next": [
+          29
+        ]
+      },
+      {
+        "us": 113.833,
+        "id": 29,
+        "op": "Linear",
+        "native": true,
+        "saved_bytes": 327680,
+        "shape": [
+          2,
+          64,
+          512
+        ],
+        "device": "cpu",
+        "next": [
+          36,
+          37,
+          38
+        ]
+      },
+      {
+        "us": 32.75,
+        "id": 36,
+        "op": "LayerNorm",
+        "native": true,
+        "saved_bytes": 67072,
+        "shape": [
+          2,
+          64,
+          128
+        ],
+        "device": "cpu",
+        "next": [
+          17,
+          46,
+          47
+        ]
+      },
+      {
+        "us": 1.125,
+        "id": 17,
+        "op": "Add",
+        "native": true,
+        "saved_bytes": 0,
+        "shape": [
+          2,
+          64,
+          128
+        ],
+        "device": "cpu",
+        "next": [
+          19,
+          20
+        ]
+      },
+      {
+        "us": 38.042,
+        "id": 20,
+        "op": "Linear",
+        "native": true,
+        "saved_bytes": 131072,
+        "shape": [
+          2,
+          64,
+          128
+        ],
+        "device": "cpu",
+        "next": [
+          26,
+          27,
+          28
+        ]
+      },
+      {
+        "us": 0.666,
+        "id": 26,
+        "op": "Reshape",
+        "native": true,
+        "saved_bytes": 0,
+        "shape": [
+          2,
+          64,
+          128
+        ],
+        "device": "cpu",
+        "next": [
+          35
+        ]
+      },
+      {
+        "us": 1.0,
+        "id": 35,
+        "op": "Transpose",
+        "native": true,
+        "saved_bytes": 0,
+        "shape": [
+          2,
+          64,
+          4,
+          32
+        ],
+        "device": "cpu",
+        "next": [
+          45
+        ]
+      },
+      {
+        "us": 36.958,
+        "id": 45,
+        "op": "MatMul",
+        "native": true,
+        "saved_bytes": 196608,
+        "shape": [
+          2,
+          4,
+          64,
+          32
+        ],
+        "device": "cpu",
+        "next": [
+          53,
+          54
+        ]
+      },
+      {
+        "us": 9.542,
+        "id": 53,
+        "op": "Softmax",
+        "native": true,
+        "saved_bytes": 131072,
+        "shape": [
+          2,
+          4,
+          64,
+          64
+        ],
+        "device": "cpu",
+        "next": [
+          58
+        ]
+      },
+      {
+        "us": 0.792,
+        "id": 54,
+        "op": "Transpose",
+        "native": true,
+        "saved_bytes": 0,
+        "shape": [
+          2,
+          4,
+          64,
+          32
+        ],
+        "device": "cpu",
+        "next": [
+          59
+        ]
+      },
+      {
+        "us": 0.75,
+        "id": 58,
+        "op": "Add",
+        "native": true,
+        "saved_bytes": 0,
+        "shape": [
+          2,
+          4,
+          64,
+          64
+        ],
+        "device": "cpu",
+        "next": [
+          62
+        ]
+      },
+      {
+        "us": 1.083,
+        "id": 59,
+        "op": "Squeeze",
+        "native": true,
+        "saved_bytes": 0,
+        "shape": [
+          2,
+          64,
+          4,
+          32
+        ],
+        "device": "cpu",
+        "next": [
+          63
+        ]
+      },
+      {
+        "us": 5.708,
+        "id": 62,
+        "op": "Mul",
+        "native": true,
+        "saved_bytes": 4,
+        "shape": [
+          2,
+          4,
+          64,
+          64
+        ],
+        "device": "cpu",
+        "next": [
+          66
+        ]
+      },
+      {
+        "us": 45.666,
+        "id": 66,
+        "op": "MatMul",
+        "native": true,
+        "saved_bytes": 131072,
+        "shape": [
+          2,
+          4,
+          64,
+          64
+        ],
+        "device": "cpu",
+        "next": [
+          70,
+          71
+        ]
+      },
+      {
+        "us": 0.792,
+        "id": 70,
+        "op": "Transpose",
+        "native": true,
+        "saved_bytes": 0,
+        "shape": [
+          2,
+          4,
+          64,
+          32
+        ],
+        "device": "cpu",
+        "next": [
+          75
+        ]
+      },
+      {
+        "us": 0.666,
+        "id": 71,
+        "op": "Transpose",
+        "native": true,
+        "saved_bytes": 0,
+        "shape": [
+          2,
+          4,
+          32,
+          64
+        ],
+        "device": "cpu",
+        "next": [
+          76
+        ]
+      },
+      {
+        "us": 0.625,
+        "id": 75,
+        "op": "Squeeze",
+        "native": true,
+        "saved_bytes": 0,
+        "shape": [
+          2,
+          64,
+          4,
+          32
+        ],
+        "device": "cpu",
+        "next": [
+          63
+        ]
+      },
+      {
+        "us": 0.625,
+        "id": 76,
+        "op": "Transpose",
+        "native": true,
+        "saved_bytes": 0,
+        "shape": [
+          2,
+          4,
+          64,
+          32
+        ],
+        "device": "cpu",
+        "next": [
+          83
+        ]
+      },
+      {
+        "us": 0.541,
+        "id": 83,
+        "op": "Squeeze",
+        "native": true,
+        "saved_bytes": 0,
+        "shape": [
+          2,
+          64,
+          4,
+          32
+        ],
+        "device": "cpu",
+        "next": [
+          63
+        ]
+      },
+      {
+        "us": 104.5,
+        "id": 63,
+        "op": "Chunk",
+        "native": false,
+        "next": [
+          67
+        ]
+      },
+      {
+        "us": 0.75,
+        "id": 67,
+        "op": "Reshape",
+        "native": true,
+        "saved_bytes": 0,
+        "shape": [
+          2,
+          64,
+          3,
+          4,
+          32
+        ],
+        "device": "cpu",
+        "next": [
+          72
+        ]
+      },
+      {
+        "us": 82.916,
+        "id": 72,
+        "op": "Linear",
+        "native": true,
+        "saved_bytes": 262144,
+        "shape": [
+          2,
+          64,
+          384
+        ],
+        "device": "cpu",
+        "next": [
+          77,
+          78,
+          79
+        ]
+      },
+      {
+        "us": 33.292,
+        "id": 77,
+        "op": "LayerNorm",
+        "native": true,
+        "saved_bytes": 67072,
+        "shape": [
+          2,
+          64,
+          128
+        ],
+        "device": "cpu",
+        "next": [
+          19,
+          84,
+          85
+        ]
+      },
+      {
+        "us": 1.041,
+        "id": 19,
+        "op": "Add",
+        "native": true,
+        "saved_bytes": 0,
+        "shape": [
+          2,
+          64,
+          128
+        ],
+        "device": "cpu",
+        "next": [
+          24,
+          25
+        ]
+      },
+      {
+        "us": 118.708,
+        "id": 25,
+        "op": "Linear",
+        "native": true,
+        "saved_bytes": 524288,
+        "shape": [
+          2,
+          64,
+          128
+        ],
+        "device": "cpu",
+        "next": [
+          32,
+          33,
+          34
+        ]
+      },
+      {
+        "us": 89.709,
+        "id": 32,
+        "op": "GELU",
+        "native": true,
+        "saved_bytes": 524288,
+        "shape": [
+          2,
+          64,
+          512
+        ],
+        "device": "cpu",
+        "next": [
+          44
+        ]
+      },
+      {
+        "us": 110.666,
+        "id": 44,
+        "op": "Linear",
+        "native": true,
+        "saved_bytes": 327680,
+        "shape": [
+          2,
+          64,
+          512
+        ],
+        "device": "cpu",
+        "next": [
+          50,
+          51,
+          52
+        ]
+      },
+      {
+        "us": 32.083,
+        "id": 50,
+        "op": "LayerNorm",
+        "native": true,
+        "saved_bytes": 67072,
+        "shape": [
+          2,
+          64,
+          128
+        ],
+        "device": "cpu",
+        "next": [
+          24,
+          56,
+          57
+        ]
+      },
+      {
+        "us": 1.084,
+        "id": 24,
+        "op": "Add",
+        "native": true,
+        "saved_bytes": 0,
+        "shape": [
+          2,
+          64,
+          128
+        ],
+        "device": "cpu",
+        "next": [
+          30,
+          31
+        ]
+      },
+      {
+        "us": 38.375,
+        "id": 31,
+        "op": "Linear",
+        "native": true,
+        "saved_bytes": 131072,
+        "shape": [
+          2,
+          64,
+          128
+        ],
+        "device": "cpu",
+        "next": [
+          41,
+          42,
+          43
+        ]
+      },
+      {
+        "us": 0.667,
+        "id": 41,
+        "op": "Reshape",
+        "native": true,
+        "saved_bytes": 0,
+        "shape": [
+          2,
+          64,
+          128
+        ],
+        "device": "cpu",
+        "next": [
+          49
+        ]
+      },
+      {
+        "us": 0.75,
+        "id": 49,
+        "op": "Transpose",
+        "native": true,
+        "saved_bytes": 0,
+        "shape": [
+          2,
+          64,
+          4,
+          32
+        ],
+        "device": "cpu",
+        "next": [
+          55
+        ]
+      },
+      {
+        "us": 36.375,
+        "id": 55,
+        "op": "MatMul",
+        "native": true,
+        "saved_bytes": 196608,
+        "shape": [
+          2,
+          4,
+          64,
+          32
+        ],
+        "device": "cpu",
+        "next": [
+          60,
+          61
+        ]
+      },
+      {
+        "us": 8.75,
+        "id": 60,
+        "op": "Softmax",
+        "native": true,
+        "saved_bytes": 131072,
+        "shape": [
+          2,
+          4,
+          64,
+          64
+        ],
+        "device": "cpu",
+        "next": [
+          64
+        ]
+      },
+      {
+        "us": 0.75,
+        "id": 61,
+        "op": "Transpose",
+        "native": true,
+        "saved_bytes": 0,
+        "shape": [
+          2,
+          4,
+          64,
+          32
+        ],
+        "device": "cpu",
+        "next": [
+          65
+        ]
+      },
+      {
+        "us": 0.75,
+        "id": 64,
+        "op": "Add",
+        "native": true,
+        "saved_bytes": 0,
+        "shape": [
+          2,
+          4,
+          64,
+          64
+        ],
+        "device": "cpu",
+        "next": [
+          68
+        ]
+      },
+      {
+        "us": 0.75,
+        "id": 65,
+        "op": "Squeeze",
+        "native": true,
+        "saved_bytes": 0,
+        "shape": [
+          2,
+          64,
+          4,
+          32
+        ],
+        "device": "cpu",
+        "next": [
+          69
+        ]
+      },
+      {
+        "us": 5.417,
+        "id": 68,
+        "op": "Mul",
+        "native": true,
+        "saved_bytes": 4,
+        "shape": [
+          2,
+          4,
+          64,
+          64
+        ],
+        "device": "cpu",
+        "next": [
+          73
+        ]
+      },
+      {
+        "us": 44.667,
+        "id": 73,
+        "op": "MatMul",
+        "native": true,
+        "saved_bytes": 131072,
+        "shape": [
+          2,
+          4,
+          64,
+          64
+        ],
+        "device": "cpu",
+        "next": [
+          80,
+          81
+        ]
+      },
+      {
+        "us": 0.792,
+        "id": 80,
+        "op": "Transpose",
+        "native": true,
+        "saved_bytes": 0,
+        "shape": [
+          2,
+          4,
+          64,
+          32
+        ],
+        "device": "cpu",
+        "next": [
+          86
+        ]
+      },
+      {
+        "us": 0.625,
+        "id": 81,
+        "op": "Transpose",
+        "native": true,
+        "saved_bytes": 0,
+        "shape": [
+          2,
+          4,
+          32,
+          64
+        ],
+        "device": "cpu",
+        "next": [
+          87
+        ]
+      },
+      {
+        "us": 0.583,
+        "id": 86,
+        "op": "Squeeze",
+        "native": true,
+        "saved_bytes": 0,
+        "shape": [
+          2,
+          64,
+          4,
+          32
+        ],
+        "device": "cpu",
+        "next": [
+          69
+        ]
+      },
+      {
+        "us": 0.542,
+        "id": 87,
+        "op": "Transpose",
+        "native": true,
+        "saved_bytes": 0,
+        "shape": [
+          2,
+          4,
+          64,
+          32
+        ],
+        "device": "cpu",
+        "next": [
+          91
+        ]
+      },
+      {
+        "us": 0.5,
+        "id": 91,
+        "op": "Squeeze",
+        "native": true,
+        "saved_bytes": 0,
+        "shape": [
+          2,
+          64,
+          4,
+          32
+        ],
+        "device": "cpu",
+        "next": [
+          69
+        ]
+      },
+      {
+        "us": 456.125,
+        "id": 69,
+        "op": "Chunk",
+        "native": false,
+        "next": [
+          74
+        ]
+      },
+      {
+        "us": 0.583,
+        "id": 74,
+        "op": "Reshape",
+        "native": true,
+        "saved_bytes": 0,
+        "shape": [
+          2,
+          64,
+          3,
+          4,
+          32
+        ],
+        "device": "cpu",
+        "next": [
+          82
+        ]
+      },
+      {
+        "us": 83.0,
+        "id": 82,
+        "op": "Linear",
+        "native": true,
+        "saved_bytes": 262144,
+        "shape": [
+          2,
+          64,
+          384
+        ],
+        "device": "cpu",
+        "next": [
+          88,
+          89,
+          90
+        ]
+      },
+      {
+        "us": 33.083,
+        "id": 88,
+        "op": "LayerNorm",
+        "native": true,
+        "saved_bytes": 67072,
+        "shape": [
+          2,
+          64,
+          128
+        ],
+        "device": "cpu",
+        "next": [
+          30,
+          92,
+          93
+        ]
+      },
+      {
+        "us": 3.417,
+        "id": 30,
+        "op": "Add",
+        "native": true,
+        "saved_bytes": 0,
+        "shape": [
+          2,
+          64,
+          128
+        ],
+        "device": "cpu",
+        "next": [
+          39,
+          40
+        ]
+      },
+      {
+        "us": 4.25,
+        "id": 39,
+        "op": "IndexedRead",
+        "native": true,
+        "saved_bytes": 512,
+        "shape": [
+          2,
+          64,
+          128
+        ],
+        "device": "cpu",
+        "next": [
+          16
+        ]
+      },
+      {
+        "us": 31.0,
+        "id": 40,
+        "op": "IndexedRead",
+        "native": true,
+        "saved_bytes": 256,
+        "shape": [
+          64,
+          128
+        ],
+        "device": "cpu",
+        "next": [
+          48
+        ]
+      }
+    ],
+    "memory": {
+      "cpu": {
+        "active_bytes": -1105856,
+        "allocations": 10,
+        "reuses": 296
+      }
+    }
+  }
+}

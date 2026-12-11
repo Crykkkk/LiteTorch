@@ -1,6 +1,6 @@
 # LiteTorch
 
-LiteTorch extends the ClownpieceTorch course framework with a C++17 tensor runtime, Python autograd, native CPU kernels, an optional CUDA backend and comparisons against PyTorch eager. The original course snapshot is tagged `course-final`. See the [roadmap](docs/ROADMAP.md) and [CPU results](docs/CPU_BENCHMARK.md).
+LiteTorch extends the ClownpieceTorch course framework with a C++17 tensor runtime, native autograd, CPU and CUDA kernels, and a causal Transformer trainer. The [GPT training report](docs/TRAINING.md) compares outputs, gradients and complete training steps against PyTorch eager. The original course snapshot is tagged `course-final`. See the [roadmap](docs/ROADMAP.md) and [CPU results](docs/CPU_BENCHMARK.md).
 
 ## Build and test
 
@@ -27,6 +27,20 @@ print(lt.build_info(), x.grad.shape)
 ```
 
 The default build uses a sequential CPU backend. Configure with `-DCT_PARALLEL_BACKEND=pool` and set `CT_NUM_THREADS=4` before running Python to test the worker pool. Use `-DLT_PORTABLE=ON` to disable architecture-specific intrinsics or `LT_DISABLE_SME=1` at process startup to keep NEON and skip SME. Rebuild after changing CMake options. The original import path and [course graders](tests/run_course.py) remain available.
+
+## Autograd and GPT training
+
+The default C++ engine schedules a backward call from all its roots, accumulates shared gradients and checks the versions of saved storage. Python functions can participate in the same graph. Use `loss.backward(retain_graph=False)` for a training step that releases saved tensors immediately. The default keeps the graph for repeated backward calls. Set `LT_AUTOGRAD_ENGINE=python` before importing LiteTorch to run the Python implementation.
+
+```sh
+python -m litetorch.training --preset tiny --steps 20 --grad-accum 2 --dropout 0.1 --checkpoint build/tiny.zip
+python -m litetorch.training --resume build/tiny.zip --steps 40 --history build/history.json
+python -m benchmarks.trajectory --steps 40 --output build/adamw.json
+python -m benchmarks.gpt --profile tiny --batch-size 2 --sequence-length 64 --trace build/backward.json --output build/tiny.json
+python -m benchmarks.gpt --profile gpt2 --batch-size 1 --sequence-length 128 --output build/gpt2.json
+```
+
+`litetorch.training` uses a periodic token stream by default. Set `--data-dir` to a directory containing `train.bin` and `val.bin` for memory-mapped training. The trajectory check uses separate source files at the `course-final` tag as byte streams. The throughput benchmark checks a matched SGD step against PyTorch eager and accepts `--replay` for a guarded, deterministic forward. See [training, graph replay and measurements](docs/TRAINING.md) for input formats, reproducibility and limitations.
 
 ## CUDA backend
 
