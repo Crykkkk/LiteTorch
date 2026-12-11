@@ -8,6 +8,7 @@ import numpy as np
 
 import litetorch as lt
 from litetorch import nn
+from clownpiece.amp import projection_dtype
 
 
 _PRESETS = {
@@ -179,7 +180,14 @@ class GPT(nn.Module):
             if return_hidden:
                 states.append(hidden)
         hidden = self.ln_f(hidden)
-        logits = hidden @ self.token_embedding.weight.transpose(0, 1)
+        # Cast the table in parameter order. Casting its transpose would
+        # materialize [width, vocab] and leave a strided FP32 leaf gradient,
+        # preventing the embedding scatter from reusing the head gradient.
+        weight = self.token_embedding.weight
+        dtype = projection_dtype() if weight.is_cuda else None
+        if dtype is not None:
+            weight = weight.to(dtype=dtype)
+        logits = hidden @ weight.transpose(0, 1)
         if return_hidden:
             return logits, (*states, hidden)
         return logits

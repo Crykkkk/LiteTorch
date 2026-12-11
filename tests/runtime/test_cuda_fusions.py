@@ -127,3 +127,25 @@ def test_fused_overflow_skips_update_and_preserves_moments(monkeypatch):
     assert trainer._loss_scale == 8 and slot["step"] == 1
     for x, expected in zip((p, slot["exp_avg"], slot["exp_avg_sq"]), snapshot):
         np.testing.assert_array_equal(host(x), expected)
+
+
+@pytest.mark.skipif(not lt.autograd.engine.native_enabled, reason="native engine only")
+@pytest.mark.parametrize("dtype", [lt.float16, lt.bfloat16])
+@pytest.mark.parametrize("tokens", [[[3]], [[2, 3, 2, 2, 0, 6]]])
+def test_autocast_tied_head_reuses_projection_grad(dtype, tokens):
+    from benchmarks.gpt import TrainingPair
+
+    config = GPTConfig.preset("tiny", vocab_size=1031, block_size=8, n_layer=1, n_embd=32)
+    pair = TrainingPair(config, device="cuda:0", precision=dtype, seed=42, lr=3e-4,
+                        batch_size=1, sequence_length=len(tokens[0]))
+    ids = np.array(tokens, dtype=np.int64)
+    pair.candidate_inputs = lt.from_numpy(ids, device="cuda"), pair.candidate_inputs[1]
+    pair.reference_inputs = torch.from_numpy(ids).cuda(), pair.reference_inputs[1]
+    pair.forward = lt.compile(pair.model)
+    with lt.autograd.profile() as traces:
+        pair.verify_step()
+        pair.verify_step()
+    assert pair.forward.cache_info().hits == 1
+    assert [row["indexed_accumulations"] for row in traces] == [1, 1]
+    grad = pair.model.token_embedding.weight.grad
+    assert grad.is_contiguous() and grad.dtype == lt.float32
