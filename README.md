@@ -1,6 +1,6 @@
 # LiteTorch
 
-LiteTorch extends the ClownpieceTorch course framework with a C++17 tensor runtime, native autograd, CPU and CUDA kernels, and a causal Transformer trainer. The [GPT training report](docs/TRAINING.md) compares outputs, gradients and complete training steps against PyTorch eager. The original course snapshot is tagged `course-final`. See the [roadmap](docs/ROADMAP.md) and [CPU results](docs/CPU_BENCHMARK.md).
+LiteTorch extends the ClownpieceTorch course framework with a C++17 tensor runtime, native autograd, CPU and CUDA kernels, and a causal Transformer trainer. The [RTX 4090 training report](docs/CUDA_TRAINING.md) compares GPT-2 Small against PyTorch eager and SDPA with fused SGD. The [CPU training report](docs/TRAINING.md) covers the Apple M5 and the autograd engine. The original course snapshot is tagged `course-final`. See the [roadmap](docs/ROADMAP.md) and [CPU results](docs/CPU_BENCHMARK.md).
 
 ## Build and test
 
@@ -44,13 +44,18 @@ python -m benchmarks.gpt --profile gpt2 --batch-size 1 --sequence-length 128 --o
 
 ## CUDA backend
 
-For the first RTX 4090 measurements, see [CUDA results](docs/CUDA_BENCHMARK.md). The backend targets SM80+ and defaults to SM89. Use a CUDA toolkit with NVCC 11.8+, cuBLAS development files, a compatible host C++ compiler, and the same Python environment for CMake and the benchmarks. The CPU and CUDA build directories both produce the in-place Python extension.
+On one RTX 4090, GPT-2 Small (124M, 1 x 1,024, BF16) reached **46,276 tokens/s** per full SGD step versus **38,825** with PyTorch SDPA and fused SGD. A separate 6,000-step AdamW run on raw Shakespeare bytes sustained **40,420 tokens/s** including validation. The paired FP32 run favored PyTorch.
+
+See the [GPT-2 and cuBLAS measurements](docs/CUDA_TRAINING.md) and the [original operator baseline](docs/CUDA_BENCHMARK.md). The backend targets SM80+ and defaults to SM89. Use a CUDA toolkit with NVCC 11.8+, cuBLAS development files, a compatible host C++ compiler, and the same Python environment for CMake and the benchmarks. The CPU and CUDA build directories both produce the in-place Python extension.
 
 ```sh
 cmake -S . -B build/cuda -DLT_WITH_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES=89 -DCMAKE_BUILD_TYPE=Release -DPython_EXECUTABLE="$(command -v python)"
 cmake --build build/cuda --parallel 2
 python -m benchmarks.cuda --check-only --profile smoke --dtype all --output build/cuda/checks.json
 python -m benchmarks.cuda --profile projection --dtype all --output build/cuda/projection.json
+python -m benchmarks.gpt --device cuda --profile gpt2 --precision bfloat16 --batch-size 1 \
+  --sequence-length 1024 --warmup 5 --repeats 21 --lr 0.0003 --torch-attention sdpa \
+  --torch-sgd fused --output build/cuda/gpt2-sdpa.json
 ```
 
 ```python
@@ -68,7 +73,7 @@ lt.cuda.synchronize()
 ```
 
 - Each device owns one ordered stream. Use `x.to("cuda:0", non_blocking=True)` for staged uploads. The ring holds up to three 8 MiB pinned buffers. CPU reads and cross-device copies wait for completion. Pickles store portable CPU values.
-- `lt.cuda.memory_stats()` reports live and peak block capacity, idle blocks retained by LiteTorch, and allocation/reuse counts. The software cache has a 256 MiB limit per device. Driver reservations, CUDA contexts and cuBLAS workspace fall outside these counters. `empty_cache()` drains the device stream and trims idle storage.
+- `lt.cuda.memory_stats()` reports live and peak block capacity, idle blocks retained by LiteTorch, and allocation/reuse counts. The software cache has a 256 MiB limit per device. The CUDA pool retains pages across synchronizations up to a release threshold of min(5 GiB, device memory / 4). The counters `reserved_bytes` and `peak_reserved_bytes` include active blocks and idle pages in this pool. CUDA contexts and cuBLAS workspace are separate. `empty_cache()` drains the device stream and trims idle storage.
 - `lt.autocast` selects the CUDA matmul and Linear dtype. The benchmark keeps FP32 parameters and updates, with FP32 accumulation for GEMM and reduced MSE. It uses the same input, initial state, loss and SGD learning rate in both frameworks. The FP16 case uses unscaled gradients.
 - `--check-only` runs numerical and memory checks. Timed runs also compare gradients and parameters after warmup and sampling. The `projection` profile uses 1,024 positions and 768 → 3,072 → 768 projections in a residual MLP. Tokens/s measures this MLP step.
 - `benchmarks` records CUDA event intervals on each framework's stream and synchronized wall times for the same calls. The event interval includes any gaps in submission. `--inner` sets calls per sample. `preallocated_gemm` alternates native and cuBLAS launches in C++ with one output buffer and at least ten launches per sample. GEMM throughput uses 2MNK per matrix. Bandwidth uses logical tensor bytes. FP32 comparisons disable TF32.

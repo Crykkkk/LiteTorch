@@ -1,5 +1,7 @@
 # RTX 4090 单卡实测
 
+本文保留最初的算子基线。更新后的三精度 GEMM、完整 GPT-2 和持续训练见 [4090 训练报告](CUDA_TRAINING.md)。
+
 2026-12-11，LiteTorch `3ccf499`。手写 FP16 前向投影为 **93.07 TFLOP/s**，同形状 cuBLAS 为 **129.99 TFLOP/s**。输入梯度的差距较大。残差 MLP 的两种混合精度配置在这台机器上均快于 PyTorch eager，FP32 较慢。PyTorch 的跨进程时延波动较大，建议以同卡 GEMM 对照作为当前性能结论。
 
 ## 运行条件和口径

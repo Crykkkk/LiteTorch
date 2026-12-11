@@ -1,6 +1,6 @@
 # LiteTorch 反向引擎与 GPT 训练
 
-实测版本为 `aace42c`。机器为 Apple M5，CPU FP32，LiteTorch 顺序后端启用 SME 和 NEON，PyTorch 2.15.0 eager 的算子线程数设为 1。两个框架在同一进程中交替先后执行。以下是本机结果，CUDA 新路径仍需在 4090 验收。
+实测版本为 `aace42c`。机器为 Apple M5，CPU FP32，LiteTorch 顺序后端启用 SME 和 NEON，PyTorch 2.15.0 eager 的算子线程数设为 1。两个框架在同一进程中交替先后执行。以下记录本机结果。CUDA 版本见 [RTX 4090 训练实测](CUDA_TRAINING.md)。
 
 ## 训练步吞吐
 
@@ -90,4 +90,4 @@ python -m benchmarks.gpt --profile gpt2 --batch-size 1 --sequence-length 1024 --
 python -m benchmarks.trajectory --steps 40 --output build/adamw.json
 ```
 
-GPU 恢复后先按[路线图](ROADMAP.md)复测 Phase 2。新训练基准可先使用 `python -m benchmarks.gpt --profile tiny --device cuda:0 --precision float32 --check-only`。对照进程同时持有两套模型及其梯度，应先确认可用显存，再增加规模。
+GPU 上可先用 `python -m benchmarks.gpt --profile tiny --device cuda:0 --precision float32 --check-only` 检查构建。完整配置及显存口径见 [4090 实测](CUDA_TRAINING.md)。
