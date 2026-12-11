@@ -8,7 +8,7 @@ LiteTorch trained with AdamW at **62,663 tokens/s** after warmup, compared with 
 
 ![BF16 training throughput, validation loss and earlier SGD step timings](docs/media/phase7.svg)
 
-[Training protocol and results](docs/PHASE7.md) · [Per-seed measurements](benchmarks/results/rtx-4090-training/phase7.json) · [CUDA graph runtime](clownpiece/tensor/cuda/graph.cu)
+[Muon vs AdamW time to validation loss](docs/MUON.md) · [Training protocol and results](docs/PHASE7.md) · [Per-seed measurements](benchmarks/results/rtx-4090-training/phase7.json) · [CUDA graph runtime](clownpiece/tensor/cuda/graph.cu)
 
 ## Build and test
 
