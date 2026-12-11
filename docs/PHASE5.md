@@ -1,5 +1,7 @@
 # Phase 5 · 单卡 GPT-2 训练与手写 CUDA 内核
 
+后续严格 FP32、TF32 和热点矩乘调优见 [Phase 5D](PHASE5D.md)。下表保留本阶段原始口径。
+
 在 RTX 4090 上，124,439,808 参数的 GPT-2 Small 使用手写 CUDA 路径，BF16 完整 SGD 训练步达到 **约 64,440 tokens/s**。吞吐为同卡 PyTorch eager 的 **1.28 倍**，为 Inductor reduce-overhead 的 **81.0%**。另用 AdamW 训练 1,024,000 个字节 token，含验证实测 **53,102 tokens/s**。
 
 ## 完整训练步
