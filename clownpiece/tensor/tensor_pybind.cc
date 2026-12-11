@@ -1,6 +1,7 @@
 #include "cpu.h"
 #include <pybind11/pybind11.h>
 #include <pybind11/operators.h>
+#include <pybind11/numpy.h>
 #include <pybind11/stl.h>
 #include <sstream>
 #include <climits>
@@ -66,7 +67,10 @@ void read_indices(py::handle obj, size_t depth, shape_t& shape, std::vector<int6
     for (auto item : items) read_indices(item, depth + 1, shape, data);
 }
 
+void bind_autograd(py::module_& m);
+
 PYBIND11_MODULE(tensor_impl, m) {
+    bind_autograd(m);
     m.def("build_info", [] {
         const char* policy = "seq";
         size_t threads = 1;
@@ -135,6 +139,26 @@ PYBIND11_MODULE(tensor_impl, m) {
     m.def("typed_empty", [](const shape_t& dims, const std::string& type, const std::string& device) {
         return Tensor(dims, at::parse_type(type), at::parse_device(device));
     });
+    m.def("from_numpy", [](const py::array& array) {
+        auto src = py::array::ensure(array, py::array::c_style);
+        if (!src) throw py::value_error("Could not make array contiguous");
+        shape_t shape;
+        for (int i = 0; i < src.ndim(); ++i) {
+            if (src.shape(i) > INT_MAX) throw py::value_error("Array dimension too large");
+            shape.push_back(static_cast<int>(src.shape(i)));
+        }
+        at::DType type;
+        if (!src.dtype().attr("isnative").cast<bool>()) throw py::type_error("Expected native byte order");
+        const auto kind = src.dtype().kind();
+        if (kind == 'f' && src.itemsize() == 4) type = at::DType::Float32;
+        else if (kind == 'i' && src.itemsize() == 4) type = at::DType::Int32;
+        else if (kind == 'i' && src.itemsize() == 8) type = at::DType::Int64;
+        else if (kind == 'f' && src.itemsize() == 2) type = at::DType::Float16;
+        else throw py::type_error("Expected float32, float16, int32 or int64 array");
+        Tensor result(shape, type);
+        if (src.nbytes()) std::memcpy(result.get_storage().host(), src.data(), src.nbytes());
+        return result;
+    }, py::arg("array").noconvert());
     m.def("index_tensor", [](py::object values, const std::string& type) {
         shape_t shape;
         std::vector<int64_t> data;
@@ -168,6 +192,18 @@ PYBIND11_MODULE(tensor_impl, m) {
         .def("to", [](const Tensor& t, const std::string& device, bool non_blocking) {
             return t.to(at::parse_device(device), non_blocking);
         }, py::arg("device"), py::arg("non_blocking") = false, RELEASE_GIL)
+        .def_property_readonly("version", [](const Tensor& t) { return t.get_storage().version(); })
+        .def("numpy", [](const Tensor& t) {
+            Tensor host = t.to(at::Device::CPU).contiguous();
+            if (host.type() == at::DType::BFloat16) host = host.as_float();
+            py::array result(py::dtype(at::type_name(host.type())), host.get_shape());
+            if (host.numel()) {
+                const auto* start = static_cast<const char*>(host.get_storage().host());
+                std::memcpy(result.mutable_data(), start + host.get_offset()*at::element_size(host.type()),
+                            result.nbytes());
+            }
+            return result;
+        })
         .def("fill_", &Tensor::fill_, RELEASE_GIL)
         .def("data_at", [](const Tensor& t, int i) { return scalar(t, t.offset_at(i)); })
         .def("change_data_at", [](Tensor& t, int i, float value) {

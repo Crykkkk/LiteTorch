@@ -53,11 +53,12 @@ void pack_panel(float* dst, const float* src, int lanes, int k, int lane_step, i
     for (int p = 0; p < k; ++p) std::copy_n(src + p*k_step, panel, dst + p*panel);
     return;
   }
-  if (lanes == panel && k_step == 1 && k % panel == 0) {
-    transpose_panel(dst, src, k, lane_step);
-    return;
+  int prefix = 0;
+  if (lanes == panel && k_step == 1) {
+    prefix = k / panel * panel;
+    if (prefix) transpose_panel(dst, src, prefix, lane_step);
   }
-  for (int p = 0; p < k; ++p) {
+  for (int p = prefix; p < k; ++p) {
     for (int j = 0; j < lanes; ++j) dst[p*panel+j] = src[p*k_step+j*lane_step];
     std::fill(dst + p*panel+lanes, dst + (p+1)*panel, 0.f);
   }
@@ -67,12 +68,26 @@ void pack_panel(float* dst, const float* src, int lanes, int k, int lane_step, i
 // predicated stores trim the right edge without touching the next row.
 __arm_locally_streaming __arm_new("za") __attribute__((target("sme"), noinline))
 void multiply_column(const float* left, const float* right, float* output,
-                     int m, int cols, int k, int ldc) {
+                     int m, int cols, int k, int ldc, bool accumulate) {
   const svbool_t all = svptrue_b32();
   const svbool_t first = svwhilelt_b32_s32(0, cols);
   const svbool_t second = svwhilelt_b32_s32(16, cols);
   for (int row = 0; row < m; row += panel) {
     svzero_za();
+    // Reload the previous depth panel before continuing the exact same
+    // sequence of outer products. Predication also protects both tails.
+    if (accumulate) {
+      for (int i = 0; i < 16 && row+i < m; ++i) {
+        const float* src = output + (row+i)*ldc;
+        svld1_hor_za32(0, i, first, src);
+        if (cols > 16) svld1_hor_za32(1, i, second, src + 16);
+        if (row+i+16 < m) {
+          src += 16*ldc;
+          svld1_hor_za32(2, i, first, src);
+          if (cols > 16) svld1_hor_za32(3, i, second, src + 16);
+        }
+      }
+    }
     const float* a = left + size_t(row)*k;
     for (int p = 0; p < k; ++p) {
       const auto a0 = svld1_f32(all, a + p*panel);
@@ -126,25 +141,37 @@ bool try_sme(const Tensor& a, const Tensor& b, Tensor& output) {
     m = output.numel() / n;
     row_stride = k;
   }
-  if (m < 16 || n < 16 || k < 16 || k > 16384 || size_t(m)*k > (1u << 24)) return false;
-  const size_t row_blocks = (m + panel - 1) / panel;
-  const size_t col_blocks = (n + panel - 1) / panel;
-  Storage left(row_blocks * panel * k);
+  if (m < 16 || n < 16 || k < 16) return false;
+  // The tied vocabulary projection has a very deep dX and a very tall dW.
+  // Bound both the packed working set and the distance between output stores.
+  constexpr int depth_limit = 2048;
+  const int pack_k = std::min(k, depth_limit);
+  const int pack_m = std::min(2048, (1 << 20) / (pack_k * panel) * panel);
+  const size_t col_blocks = (size_t(n) + panel - 1) / panel;
+  Storage left(size_t((std::min(pack_m, m) + panel - 1) / panel) * panel * pack_k);
   const float* x = a.data();
   const float* y = b.data();
   float* z = output.data();
   float* packed = left.floats();
-  parallel_detail::parallel_for(0, row_blocks, [&](size_t i) {
-    const int row = i * panel;
-    pack_panel(packed + size_t(row)*k, x + row*row_stride, std::min(panel, m-row), k, row_stride, as[d+1]);
-  }, 8);
-  parallel_detail::parallel_for(0, col_blocks, [&](size_t j) {
-    const int col = j * panel;
-    const int cols = std::min(panel, n-col);
-    Storage right(size_t(panel)*k);
-    pack_panel(right.floats(), y + col*bs[d+1], cols, k, bs[d+1], bs[d]);
-    multiply_column(packed, right.floats(), z + col, m, cols, k, n);
-  }, 2);
+  for (int row0 = 0; row0 < m; row0 += pack_m) {
+    const int rows = std::min(pack_m, m - row0);
+    const size_t row_blocks = (rows + panel - 1) / panel;
+    for (int p = 0; p < k; p += pack_k) {
+      const int depth = std::min(pack_k, k - p);
+      parallel_detail::parallel_for(0, row_blocks, [&](size_t i) {
+        const int row = i * panel;
+        pack_panel(packed + size_t(row)*depth, x + (row0+row)*row_stride + p*as[d+1],
+                   std::min(panel, rows-row), depth, row_stride, as[d+1]);
+      }, 8);
+      parallel_detail::parallel_for(0, col_blocks, [&](size_t j) {
+        const int col = j * panel;
+        const int cols = std::min(panel, n-col);
+        Storage right(size_t(panel)*depth);
+        pack_panel(right.floats(), y + col*bs[d+1] + p*bs[d], cols, depth, bs[d+1], bs[d]);
+        multiply_column(packed, right.floats(), z + row0*n + col, rows, cols, depth, n, p != 0);
+      }, 2);
+    }
+  }
   return true;
 #else
   return false;

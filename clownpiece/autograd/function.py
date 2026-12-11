@@ -3,7 +3,7 @@
 """
 
 from typing import List, Union
-import copy
+from . import engine
 import math
 import threading
 
@@ -17,8 +17,17 @@ from clownpiece.utils_ import wrap_tuple
 class Context():
     def __init__(self):
         self.saved_tensors = []
+        self.versions = []
+
+    def watch(self, *impls):
+        self.versions.extend((x, x.version) for x in impls if x is not None)
+
+    def validate(self):
+        if any(x.version != version for x, version in self.versions):
+            raise RuntimeError("A saved tensor was modified in-place")
         
     def save_for_backward(self, *args) -> None:
+        self.watch(*(x._impl for x in args if isinstance(x, Tensor)))
         self.saved_tensors.extend(
             [self.repack_tensor(tensor) for tensor in args if isinstance(tensor, Tensor)]
         )
@@ -30,7 +39,7 @@ class Context():
     def repack_tensor(tensor: Tensor):
         # avoid cyclic reference
         if isinstance(tensor, Tensor):
-            return copy.copy(tensor) # shallow copy
+            return Tensor(tensor._impl, requires_grad=tensor.requires_grad)
         else:
             return tensor
     
@@ -55,7 +64,8 @@ class Function(Node):
     
     # run forward pass
     def apply(self, *args, **kwargs):
-      # your implement here
+      if engine.native_enabled and type(self) in _NATIVE and not kwargs:
+          return engine.apply(type(self).__name__, args)
 
       # step 1. initialize self.ctx and populate self.next_edges
       self.ctx = Context()
@@ -75,6 +85,8 @@ class Function(Node):
       # step 3. set grad_fn for outputs to self
       # output 的其他参数似乎应该让 forward 实现，另外 wrap tuple 也让 forward 他们实现
       outputs = wrap_tuple(outputs)
+      self._outputs = [(x.shape, x.dtype, x.device) if isinstance(x, Tensor) else None
+                       for x in outputs]
       for output_nr, output in enumerate(outputs):
           if isinstance(output, Tensor) and output.dtype not in ("int32", "int64"):
               output.requires_grad = True
@@ -84,6 +96,27 @@ class Function(Node):
       # step 4. return outputs
       return outputs[0] if len(outputs) == 1 else outputs
     
+    def _run_backward(self, args):
+        if self.ctx is not None:
+            self.ctx.validate()
+        if hasattr(self, "_outputs"):
+            args = list(args) + [None] * (len(self._outputs) - len(args))
+            for i, spec in enumerate(self._outputs):
+                if spec is None:
+                    continue
+                shape, dtype, device = spec
+                if args[i] is None:
+                    if dtype not in ("int32", "int64"):
+                        args[i] = zeros(shape, dtype=dtype, device=device)
+                elif args[i].shape != shape or args[i].device != device:
+                    raise ValueError(f"Gradient mismatch for {type(self).__name__} output {i}")
+        gradients = wrap_tuple(self.run(*args))
+        n = len(self.next_edges)
+        # Some legacy operations also return None for non-tensor arguments.
+        if len(gradients) < n or any(g is not None for g in gradients[n:]):
+            raise ValueError(f"{type(self).__name__} backward expected {n} tensor gradients")
+        return gradients[:n]
+
     # run backward pass
     def run(self, *args):
         if not is_grad_enabled():
@@ -956,3 +989,9 @@ class Broadcast(Function):
                 ctx.input_shapes,
             )
         )
+
+
+# Exact types only. User subclasses can override either side of a derivative.
+_NATIVE = frozenset((Add, Sub, Mul, Div, Neg, MatMul, Tanh, Exp, Log, Sqrt, Pow,
+                     Transpose, View, Reshape, Clone, Contiguous, Squeeze, Unsqueeze,
+                     BroadcastTo, Sum, Mean, Softmax, IndexedRead, Cast))

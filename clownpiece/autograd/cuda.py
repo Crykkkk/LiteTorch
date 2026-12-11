@@ -30,6 +30,7 @@ class Linear(_CudaFunction):
             ctx.x = matrix if weight.requires_grad else None
             ctx.weight = weight._impl if x.requires_grad else None
             ctx.need_bias = bias.requires_grad
+            ctx.watch(ctx.x, ctx.weight)
         if x.dim() != 2:
             out = out.view([*x.shape[:-1], weight.shape[0]])
         return _wrap(out)
@@ -59,6 +60,7 @@ class LayerNorm(_CudaFunction):
         if ctx is not None:
             ctx.input_shape = list(x.shape)
             ctx.matrix, ctx.w, ctx.mean, ctx.rstd = matrix, w, mean, rstd
+            ctx.watch(matrix, w)
             ctx.needs = (x.requires_grad, weight is not None and weight.requires_grad,
                          bias is not None and bias.requires_grad)
         return _wrap(y.view(list(x.shape)))
@@ -81,6 +83,7 @@ class MSELoss(_CudaFunction):
         a, b = x._impl.contiguous(), target._impl.contiguous()
         if ctx is not None:
             ctx.x, ctx.target, ctx.mean = a, b, mean
+            ctx.watch(a, b)
             ctx.needs = (x.requires_grad, target.requires_grad)
         return _wrap(cp.cuda_mse(a, b, mean))
 

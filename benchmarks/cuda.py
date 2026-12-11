@@ -421,6 +421,7 @@ def main():
     torch.backends.cuda.matmul.allow_bf16_reduced_precision_reduction = False
     revision, dirty = source_version()
     metadata = dict(timestamp=datetime.now(timezone.utc).isoformat(), revision=revision, dirty=dirty,
+                    native_autograd=lt.autograd.engine.native_enabled,
                     build=lt.build_info(), python=platform.python_version(), torch=str(torch.__version__),
                     torch_cuda=torch.version.cuda, device=args.device, gpu=lt.cuda.get_device_name(args.device),
                     capability=torch.cuda.get_device_capability(args.device), profile=args.profile,

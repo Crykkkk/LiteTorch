@@ -63,12 +63,34 @@ def cases(profile, seed, validation):
         for _ in range(32):
             result = result + g
         def run():
-            result.backward(g)
+            result.backward(g, retain_graph=True)
             return a.grad
         return run
 
     validation["backward_32_add"] = dict(max_abs=check(chain(0)(), chain(1)()))
     yield "backward_32_add", chain
+    # Keep construction out of the measured region. Eight nonlinear branches
+    # depend on one activation and one shared weight. Vary their upstream seeds.
+    vector = pair(rng.normal(size=64), True)
+    shared = pair(rng.normal(size=64), True)
+    seeds = [pair(rng.normal(size=64)) for _ in range(8)]
+
+    def fanout(i):
+        a, w = vector[i], shared[i]
+        a.grad = w.grad = None
+        hidden = a.tanh()
+        roots = tuple((hidden * w).tanh() for _ in seeds)
+        gradients = tuple(s[i] for s in seeds)
+        run_backward = lt.backward if i == 0 else torch.autograd.backward
+        return lambda: run_backward(roots, gradients, retain_graph=True)
+
+    for i in range(2):
+        fanout(i)()
+    validation["backward_shared_8"] = dict(
+        dx_max_abs=check(vector[0].grad, vector[1].grad),
+        dw_max_abs=check(shared[0].grad, shared[1].grad))
+    yield "backward_shared_8", fanout
+
     train = TrainingPair(profile, rng)
     validation["first_step"] = train.verify_step()
     yield "mlp_sgd_step", lambda i: lambda: train.step(i)
@@ -145,6 +167,7 @@ def main():
                     cpu=cpu_name(), logical_cpus=os.cpu_count(), torch=str(torch.__version__),
                     build=build, revision=revision, dirty=dirty, seed=args.seed,
                     torch_threads=torch.get_num_threads(), numpy=np.__version__,
+                    native_autograd=lt.autograd.engine.native_enabled,
                     autograd_parallel=os.getenv("CT_AUTOGRAD_PARALLEL") == "1",
                     warmup=args.warmup, repeats=args.repeats)
     print(json.dumps(metadata))

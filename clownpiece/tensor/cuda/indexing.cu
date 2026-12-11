@@ -123,7 +123,8 @@ void indexed_read(const Tensor& x, const Tensor& ids, int dim, IndexMode mode, T
   check_launch("CUDA indexed read");
 }
 
-void indexed_backward(const Tensor& grad, const Tensor& ids, int dim, IndexMode mode, Tensor& dx) {
+void indexed_backward(const Tensor& grad, const Tensor& ids, int dim, IndexMode mode, Tensor& dx,
+                      bool add_to_existing) {
   bool scalar = true;
   for (int d = 0; d < grad.dim(); ++d) {
     if (grad.size(d) > 1 && grad.get_stride()[d] != 0) scalar = false;
@@ -133,7 +134,7 @@ void indexed_backward(const Tensor& grad, const Tensor& ids, int dim, IndexMode 
   auto launch = [&](auto* data) {
     auto run = [&](auto map, bool unique) {
       accumulate<<<blocks_for(grad.numel()), kThreads, 0, queue>>>(
-          data, ptr<int>(ids), ptr<float>(dx), grad.numel(), map, scalar, unique);
+          data, ptr<int>(ids), ptr<float>(dx), grad.numel(), map, scalar, unique && !add_to_existing);
     };
     if (mode == IndexMode::Embedding) {
       run(EmbeddingMap{Divider::make(dx.size(1)), unsigned(dx.size(0))}, ids.numel() == 1);

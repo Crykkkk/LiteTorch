@@ -1,6 +1,7 @@
 #pragma once
 
 #include "meta.h"
+#include <atomic>
 #include <cstdint>
 #include <stdexcept>
 #include <string>
@@ -62,6 +63,11 @@ class Storage {
   DType type() const { return type_; }
   Device device() const { return device_; }
   bool shares(const Storage& other) const { return memory_ == other.memory_; }
+  uint64_t version() const { return version_ ? version_->load(std::memory_order_relaxed) : 0; }
+  void mark_written() const {
+    if (version_) version_->fetch_add(1, std::memory_order_relaxed);
+  }
+  bool unique() const { return memory_.use_count() == 1; }
   void* raw() const { return memory_.get(); }
   void* host() const;
   float* floats() const;
@@ -76,6 +82,8 @@ class Storage {
   DType type_ = DType::Float32;
   Device device_ = Device::CPU;
   std::shared_ptr<void> memory_;
+  // Tensor views share this counter, including views made before an activation is saved.
+  std::shared_ptr<std::atomic<uint64_t>> version_;
 };
 
 }  // namespace at

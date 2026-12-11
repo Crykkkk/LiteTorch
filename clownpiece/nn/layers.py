@@ -1,13 +1,33 @@
 # Linear, Embedding, LayerNorm, BatchNorm, MultiheadAttention
 
 from typing import Optional
-from clownpiece.tensor import Tensor, empty, ones, zeros
+from clownpiece.tensor import Tensor, empty, ones, zeros, _graph_capture, is_grad_enabled_with_params
+from clownpiece import tensor_impl as cp
+from clownpiece.autograd import engine
 from clownpiece.autograd import no_grad
 from clownpiece.amp import projection_dtype
 from clownpiece.nn.module import Module, Parameter, Buffer
 from . import init
 import math
 
+
+
+def _linear(x, weight, bias):
+  trace = _graph_capture.get()
+  if trace is not None:
+    return trace.call("linear", _linear_impl, (x, weight, bias), {})
+  return _linear_impl(x, weight, bias)
+
+
+def _linear_impl(x, weight, bias):
+  if is_grad_enabled_with_params(x, weight, bias):
+    if engine.native_enabled:
+      return engine.apply("Linear", (x, weight, bias))
+    if x.is_cuda:
+      from clownpiece.autograd.cuda import Linear
+      return Linear.dispatch(x, weight, bias)
+    return x @ weight.transpose(0, 1) + bias
+  return Tensor(cp.linear(x._impl, weight._impl, bias._impl), requires_grad=False)
 
 
 class Linear(Module):
@@ -30,16 +50,14 @@ class Linear(Module):
       init.uniform_(self.bias, -bound, bound)
 
   def forward(self, x: Tensor) -> Tensor:
-    if x.is_cuda and self.bias is not None and x.dim() > 0:
-      from clownpiece.autograd.cuda import Linear
-      dtype = projection_dtype()
-      if dtype and x.dtype not in ("int32", "int64"):
-        return Linear.dispatch(x.to(dtype=dtype), self.weight.to(dtype=dtype), self.bias.to(dtype=dtype))
-      return Linear.dispatch(x, self.weight, self.bias)
-    output = x @ self.weight.transpose(-1, -2)
-    if self.bias is not None:
-      output = output + self.bias
-    return output
+    if self.bias is None:
+      return x @ self.weight.transpose(-1, -2)
+    dtype = projection_dtype() if x.is_cuda else None
+    if dtype and x.dtype not in ("int32", "int64"):
+      return _linear(x.to(dtype=dtype), self.weight.to(dtype=dtype), self.bias.to(dtype=dtype))
+    if self.bias.dtype != x.dtype and not x.is_cuda:
+      return x @ self.weight.transpose(-1, -2) + self.bias
+    return _linear(x, self.weight, self.bias)
 
   def extra_repr(self):
     return (
@@ -47,6 +65,13 @@ class Linear(Module):
       f"out_features={self.out_features}, "
       f"bias={self.bias is not None}"
     )
+
+
+def _embedding(weight, x):
+    from clownpiece.autograd.function import IndexedRead
+    if x.is_cuda and x.device != weight.device:
+        x = x.to(weight.device)
+    return IndexedRead.dispatch(weight, x, 0, cp.IndexMode.Embedding)
 
 
 class Embedding(Module):
@@ -60,14 +85,20 @@ class Embedding(Module):
       init.normal_(self.weight)
 
     def forward(self, x: Tensor) -> Tensor:
-      from clownpiece.autograd.function import IndexedRead
-      from clownpiece.tensor_impl import IndexMode
-      if x.is_cuda and x.device != self.weight.device:
-        x = x.to(self.weight.device)
-      return IndexedRead.dispatch(self.weight, x, 0, IndexMode.Embedding)
+      trace = _graph_capture.get()
+      if trace is not None:
+        return trace.call("embedding", _embedding, (self.weight, x), {})
+      return _embedding(self.weight, x)
 
     def extra_repr(self) -> str:
       return f"num_embd={self.num_embd}, embd_dim={self.embd_dim}"
+
+def _norm(x, weight, bias, width, eps):
+    if is_grad_enabled_with_params(x, weight, bias):
+        return engine.apply("LayerNorm", (x, weight, bias, width, eps))
+    values = [x._impl] if weight is None else [x._impl, weight._impl, bias._impl]
+    return Tensor(cp.layer_norm(values, width, eps), requires_grad=False)
+
 
 class LayerNorm(Module):
     def __init__(self, num_features: int, eps: float = 1e-5, affine: bool = True):
@@ -94,11 +125,19 @@ class LayerNorm(Module):
     def forward(self, x: Tensor) -> Tensor:
       if len(x) % self.num_features != 0:
         raise ValueError("input size must be divisible by num_features")
+      if x.is_cuda and projection_dtype() and x.dtype in ("float16", "bfloat16") and (
+            self.weight is None or self.weight.dtype == "float32"):
+        x = x.to(dtype="float32")
+      if engine.native_enabled and (
+          x.is_cuda or (x.dtype == "float32" and (self.weight is None or
+                         self.weight.dtype == self.bias.dtype == "float32"))):
+        args = (x, self.weight, self.bias, self.num_features, self.eps)
+        trace = _graph_capture.get()
+        if trace is not None:
+          return trace.call("layer_norm", _norm, args, {})
+        return _norm(*args)
       if x.is_cuda:
         from clownpiece.autograd.cuda import LayerNorm
-        if projection_dtype() and x.dtype in ("float16", "bfloat16") and (
-            self.weight is None or self.weight.dtype == "float32"):
-          x = x.to(dtype="float32")
         return LayerNorm.dispatch(x, self.weight, self.bias, self.num_features, self.eps)
       original_shape = list(x.shape)
       flattened = x.reshape([-1, self.num_features])

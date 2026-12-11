@@ -12,7 +12,7 @@ set(CT_PARALLEL_BACKEND "seq" CACHE STRING "CPU parallelism: seq, pool, thread, 
 set_property(CACHE CT_PARALLEL_BACKEND PROPERTY STRINGS seq pool thread openmp)
 
 set(core "${CMAKE_CURRENT_SOURCE_DIR}/clownpiece/tensor")
-add_library(litetorch_core STATIC ${core}/meta.cc ${core}/runtime.cc ${core}/tensor.cc ${core}/indexing.cc ${core}/cpu.cc ${core}/sme.cc)
+add_library(litetorch_core STATIC ${core}/autograd.cc ${core}/normalization.cc ${core}/meta.cc ${core}/runtime.cc ${core}/tensor.cc ${core}/indexing.cc ${core}/cpu.cc ${core}/sme.cc)
 target_compile_features(litetorch_core PUBLIC cxx_std_17)
 set_target_properties(litetorch_core PROPERTIES POSITION_INDEPENDENT_CODE ON)
 target_link_libraries(litetorch_core PUBLIC Threads::Threads)
@@ -48,7 +48,7 @@ elseif(NOT CT_PARALLEL_BACKEND STREQUAL "seq")
     message(FATAL_ERROR "Unknown CT_PARALLEL_BACKEND ${CT_PARALLEL_BACKEND}")
 endif()
 
-pybind11_add_module(tensor_impl NO_EXTRAS ${core}/tensor_pybind.cc)
+pybind11_add_module(tensor_impl NO_EXTRAS ${core}/tensor_pybind.cc ${core}/autograd_bindings.cc)
 if(LT_WITH_CUDA)
     target_sources(tensor_impl PRIVATE ${core}/cuda/bindings.cc)
 endif()

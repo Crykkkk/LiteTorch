@@ -5,6 +5,16 @@ from .amp import projection_dtype
 from typing import TYPE_CHECKING, List, Optional, Union
 import copy
 import importlib
+from contextvars import ContextVar
+
+_graph_capture = ContextVar("graph_capture", default=None)
+
+
+def _break_capture():
+  trace = _graph_capture.get()
+  if trace is not None:
+    trace.break_graph()
+
 
 if TYPE_CHECKING:
   from clownpiece.autograd.autograd import Function
@@ -209,12 +219,14 @@ class TensorBase:
     return item
 
   def __setitem__(self, idx, value):
+    _break_capture()
     if isinstance(value, TensorBase):
       self._impl[idx] = value._impl
     else:
       self._impl[idx] = value
   
   def item(self):
+    _break_capture()
     return self._impl.item()
 
   def __len__(self):
@@ -223,9 +235,11 @@ class TensorBase:
     return type(self)(self._impl.clone())
   
   def __repr__(self):
+    _break_capture()
     return f"{self._impl}"
 
   def tolist(self):
+    _break_capture()
     return self._impl.tolist()
   
 
@@ -264,12 +278,14 @@ class TensorBase:
   
   def add_(self, other, *, alpha=1.0):
     """Update in place without recording a gradient. Both shapes must match."""
+    _break_capture()
     if is_grad_enabled() and (self.requires_grad or other.requires_grad):
       raise RuntimeError("Use no_grad for in-place updates")
     self._impl.add_(other._impl, alpha)
     return self
 
   def copy_(self, other):
+    _break_capture()
     if isinstance(other, TensorBase):
       self._impl.copy_(other._impl)
     else:
@@ -443,6 +459,7 @@ class TensorBase:
     return self.__class__(softmax_impl)
   
   def scatter_(self, dim, index, src):
+    _break_capture()
     self._impl.scatter_(dim, index._impl, src._impl)
     return self
     
@@ -531,6 +548,12 @@ def scalar_to_tensor(function):
 def tensor_op(op_name, Function_name):
   def decorator(function):
     def wrapped_function(*args, **kwargs):
+      trace = _graph_capture.get()
+      if trace is not None:
+        return trace.call(op_name, invoke, args, kwargs)
+      return invoke(*args, **kwargs)
+
+    def invoke(*args, **kwargs):
       if not is_grad_enabled_with_params(*args):
         op = getattr(TensorBase, op_name)
         raw_results = op(*args, **kwargs)
@@ -608,6 +631,11 @@ class Tensor(TensorBase):
   def nbytes(self):
     return self._impl.nbytes
 
+  def numpy(self):
+    """Copy logical values to a CPU ndarray. BF16 values expand to FP32."""
+    _break_capture()
+    return self._impl.numpy()
+
   def stride(self):
     return tuple(self._impl.stride)
 
@@ -619,6 +647,12 @@ class Tensor(TensorBase):
     return self.device.startswith("cuda:")
 
   def to(self, device=None, *, dtype=None, non_blocking=False):
+    trace = _graph_capture.get()
+    if trace is not None:
+      return trace.call("to", Tensor._to, (self, device), dict(dtype=dtype, non_blocking=non_blocking))
+    return self._to(device, dtype=dtype, non_blocking=non_blocking)
+
+  def _to(self, device=None, *, dtype=None, non_blocking=False):
     if device in ("float32", "float16", "bfloat16", "int32", "int64") and dtype is None:
       dtype, device = device, None
     device = self.device if device is None else device
@@ -650,9 +684,9 @@ class Tensor(TensorBase):
   """
     Other
   """
-  def backward(self, grad: Optional["Tensor"]=None):
+  def backward(self, grad: Optional["Tensor"]=None, *, retain_graph=True):
     from clownpiece.autograd.autograd import backward
-    backward(self, grad)
+    backward(self, grad, retain_graph=retain_graph)
       
   # def requires_grad_(self, requires_grad:bool=None):
   #   if requires_grad is None:

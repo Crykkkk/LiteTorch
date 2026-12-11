@@ -1,6 +1,7 @@
 from collections import deque
 import os
 import queue
+from . import engine
 import threading
 from typing import Dict, List, Optional, Union
 
@@ -40,19 +41,13 @@ class Edge():
     
     @staticmethod
     def gradient_edge(tensor: Tensor) -> "Edge":
-      # your implement here
-
-      # case 1: tensor is not a leaf tensor -> use it's grad_fn and output_nr
+        if not tensor.requires_grad:
+            return Edge(0, None)
         if tensor.grad_fn is not None:
             return Edge(tensor.output_nr, tensor.grad_fn)
+        from clownpiece.autograd.function import AccumulateGrad
+        return Edge(0, AccumulateGrad(tensor))
 
-      # case 2: tensor is a leaf tensor and requires grad -> AccumulateGrad Function
-        if tensor.requires_grad:
-            from clownpiece.autograd.function import AccumulateGrad
-            return Edge(0, AccumulateGrad(tensor))
-
-      # case 3: tensor is a leaf tensor and requires no grad -> node = None
-        return Edge(0, None)
 
 class GraphRoot(Node):
     """
@@ -90,7 +85,15 @@ class NodeTask():
       # your implement here
 
       # step1. run the node with inputs
-      grad_inputs = self.node.run(*self.inputs)
+      if getattr(self.node, "_released", False):
+          raise RuntimeError("Backward graph already released")
+      if hasattr(self.node, "_run_backward"):
+          grad_inputs = self.node._run_backward(self.inputs)
+          if not self.base.retain_graph and hasattr(self.node, "ctx"):
+              self.node.ctx = None
+              self.node._released = True
+      else:
+          grad_inputs = self.node.run(*self.inputs)
       grad_inputs = wrap_tuple(grad_inputs)
 
       # step2. fill the input buffer in GraphTask
@@ -115,7 +118,8 @@ class GraphTask():
     dependencies: Dict[Node, int] # count of inbound degree for topological sort
     inputs_buffer: Dict[Node, List[Tensor]] # inputs_buffer to accumulate intermediate results.
     
-    def __init__(self, roots: List[Node]):
+    def __init__(self, roots: List[Node], retain_graph=True):
+        self.retain_graph = retain_graph
         roots = wrap_tuple(roots)
         roots = [root for root in roots if root is not None]
         
@@ -271,19 +275,25 @@ class GraphTask():
 """
     Execute backward pass.    
 """
-def backward(tensors: Union[Tensor, List[Tensor]], grads: Optional[Union[Tensor, List[Tensor]]] = None):
+def backward(tensors: Union[Tensor, List[Tensor]], grads: Optional[Union[Tensor, List[Tensor]]] = None,
+             *, retain_graph: bool = True):
+    """Propagate all roots together. Use retain_graph=False to free saved activations."""
     tensors = wrap_tuple(tensors)
-
     if grads is None:
-        grads = [ones_like(tensor) for tensor in tensors]
-    grads = wrap_tuple(grads)
-    
-    # wrap with GraphRoots
-    graph_roots = [
-        GraphRoot(tensor, grad) for tensor, grad in zip(tensors, grads) if tensor.requires_grad
-    ]
-
-    # execute with GraphTask
-    gt = GraphTask(graph_roots)
-    with autocast(enabled=False):
-        gt.run()
+        grads = tuple(ones_like(t) for t in tensors)
+    else:
+        grads = wrap_tuple(grads)
+    if len(tensors) != len(grads):
+        raise ValueError("Expected one gradient per output")
+    for t, grad in zip(tensors, grads):
+        if not isinstance(grad, Tensor) or not isinstance(t, Tensor):
+            raise TypeError("Expected tensors and tensor gradients")
+        if t.shape != grad.shape or t.device != grad.device:
+            raise ValueError("Gradient shape and device must match the output")
+    with autocast(enabled=False), no_grad():
+        grads = tuple(g if g.dtype == t.dtype else g.to(dtype=t.dtype) for t, g in zip(tensors, grads))
+        if engine.native_enabled:
+            engine.run(tensors, grads, retain_graph)
+        else:
+            roots = [GraphRoot(t, g) for t, g in zip(tensors, grads) if t.requires_grad]
+            GraphTask(roots, retain_graph).run()

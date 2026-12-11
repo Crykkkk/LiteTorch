@@ -267,6 +267,7 @@ size_t Tensor::get_offset(const shape_t& coord) const {
   }
 
   void Tensor::fill_(float value) const {
+    storage_.mark_written();
 #ifdef LT_WITH_CUDA
     if (device().is_cuda()) return cuda::fill(*this, value);
 #endif
@@ -430,6 +431,7 @@ size_t Tensor::get_offset(const shape_t& coord) const {
   Tensor Tensor::copy_(const Tensor& other) const {
     if (num_ != other.num_) throw std::runtime_error("mismatch numel");
     if (!num_ || this == &other) return *this;
+    storage_.mark_written();
 #ifdef LT_WITH_CUDA
     if (device().is_cuda()) require_writable(*this);
     if (device() != other.device()) {
@@ -458,6 +460,23 @@ size_t Tensor::get_offset(const shape_t& coord) const {
       return copy_(other.clone());
     } else if (is_contiguous() && type() == DType::Float32) {
       cpu::unary(other, *this, [](float x) { return x; });
+    } else if (shape_ == other.shape_) {
+      // Concatenating gradients from attention heads interleaves short dense
+      // spans. Decode coordinates once per span, including in strided views.
+      IterationPlan plan(shape_, stride_, other.stride_);
+      const auto& inner = plan.inner();
+      const size_t width = inner.extent;
+      dst += offset_ * bytes;
+      src += other.offset_ * bytes;
+      for (size_t row = 0; row < num_ / width; ++row) {
+        auto [to, from] = plan.offsets(row);
+        if (inner.left == 1 && inner.right == 1) {
+          std::memcpy(dst + to*bytes, src + from*bytes, width*bytes);
+        } else {
+          for (size_t i = 0; i < width; ++i)
+            std::memcpy(dst + (to + i*inner.left)*bytes, src + (from + i*inner.right)*bytes, bytes);
+        }
+      }
     } else {
       for (size_t i = 0; i < num_; ++i)
         std::memcpy(dst + offset_at(i)*bytes, src + other.offset_at(i)*bytes, bytes);
@@ -469,6 +488,7 @@ size_t Tensor::get_offset(const shape_t& coord) const {
     if (device() != other.device() || type() != other.type() || shape_ != other.shape_)
       throw std::invalid_argument("add_ expects identical shape, device and dtype");
     require_writable(*this);
+    storage_.mark_written();
 #ifdef LT_WITH_CUDA
     if (device().is_cuda()) {
       if (is_integer(type())) throw std::invalid_argument("add_ requires floating-point inputs");
@@ -514,6 +534,7 @@ size_t Tensor::get_offset(const shape_t& coord) const {
 
     if (device() != index.device() || device() != src.device())
       throw std::invalid_argument("Scatter requires all tensors on one device");
+    storage_.mark_written();
 #ifdef LT_WITH_CUDA
     if (device().is_cuda()) {
       require_writable(*this);

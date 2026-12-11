@@ -149,6 +149,7 @@ Storage::Storage(size_t count, DType type, Device device)
     throw std::overflow_error("Storage size overflow");
   }
   memory_ = allocator(device).allocate(count * element_size(type));
+  version_ = std::make_shared<std::atomic<uint64_t>>(0);
 }
 
 void* Storage::host() const {
