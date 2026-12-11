@@ -34,8 +34,7 @@ def check(actual, expected, tol):
     np.testing.assert_allclose(a, b, atol=tol * 3, rtol=tol * 3)
 
 
-@pytest.mark.parametrize("dtype", HALF)
-@pytest.mark.parametrize("dim", [64, 128])
+@pytest.mark.parametrize("dtype,dim", [(dt, d) for dt in HALF for d in (64, 128)] + [(lt.float32, 64)])
 @pytest.mark.parametrize("length", [1, 17, 64, 129, 511])
 def test_flash_values_and_all_gradients(dtype, dim, length):
     rng = np.random.default_rng(length)
@@ -48,13 +47,13 @@ def test_flash_values_and_all_gradients(dtype, dim, length):
     grad, g = inputs(rng, (2, 2, length, dim), dtype)
     out.backward(grad.transpose(1, 2), retain_graph=False)
     expected.backward(g.transpose(1, 2))
-    tol = 0.002 if dtype == lt.float16 else 0.015
+    tol = {lt.float32: 5e-6, lt.float16: 0.002, lt.bfloat16: 0.015}[dtype]
     check(out, expected, tol)
     for i in range(3):
         check(x.grad[:, :, i], ref.grad[:, :, i], tol)
 
 
-@pytest.mark.parametrize("dtype", HALF)
+@pytest.mark.parametrize("dtype", [lt.float32, *HALF])
 def test_flash_odd_storage_offset_and_causality(dtype):
     rng = np.random.default_rng(116)
     shape = [1, 73, 3, 2, 64]
@@ -125,7 +124,7 @@ def test_gpt_flash_replay_and_fallback(monkeypatch):
     assert all(np.isfinite(host(param.grad)).all() for param in model.parameters())
 
 
-@pytest.mark.parametrize("dtype", HALF)
+@pytest.mark.parametrize("dtype", [lt.float32, *HALF])
 @pytest.mark.parametrize("vocab", [37, 128, 50257])
 def test_private_vocab_workspace(dtype, vocab):
     rng = np.random.default_rng(vocab)
@@ -148,25 +147,25 @@ def test_private_vocab_workspace(dtype, vocab):
         x.grad = table.grad = ref.grad = weight.grad = None
         (loss * scale).backward(retain_graph=True)
         (expected * scale).backward(retain_graph=True)
-        tol = 0.003 if dtype == lt.float16 else 0.02
+        tol = {lt.float32: 1e-5, lt.float16: 0.003, lt.bfloat16: 0.02}[dtype]
         check(x.grad, ref.grad, tol)
         check(table.grad, weight.grad, tol)
 
 
-@pytest.mark.parametrize("dtype", HALF)
+@pytest.mark.parametrize("dtype", [lt.float32, *HALF])
 def test_tied_vocab_loss_matches_logits_and_keeps_embedding_gradient(dtype):
     config = GPTConfig(vocab_size=1037, block_size=128, n_layer=1, n_head=2, n_embd=128)
     model = GPT(config, device="cuda", seed=15)
     rng = np.random.default_rng(18)
     tokens = lt.from_numpy(rng.integers(4, size=(1, 97)), device="cuda")
     targets = lt.from_numpy(rng.integers(config.vocab_size, size=(1, 97)), device="cuda")
-    with lt.autocast(dtype):
+    with (lt.autocast(dtype) if dtype in HALF else nullcontext()):
         expected = lt.nn.CrossEntropyLoss()(model(tokens), targets)
     expected.backward(retain_graph=False)
     grads = [host(p.grad) for p in model.parameters()]
     for p in model.parameters():
         p.grad = None
-    with lt.autocast(dtype):
+    with (lt.autocast(dtype) if dtype in HALF else nullcontext()):
         actual = model(tokens, targets=targets)
     with (lt.autograd.profile() if lt.autograd.engine.native_enabled else nullcontext()) as profiles:
         actual.backward(retain_graph=False)

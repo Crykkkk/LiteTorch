@@ -197,7 +197,9 @@ class GPT(nn.Module):
         dropout = self.config.dropout if self.training else 0.0
         rng = self._dropout_rng
         head_dim = self.config.n_embd // self.config.n_head
-        if tokens.is_cuda and use_flash(projection_dtype(), head_dim, dropout):
+        weight = self.token_embedding.weight
+        dtype = projection_dtype() if weight.is_cuda else None
+        if tokens.is_cuda and use_flash(dtype or weight.dtype, head_dim, dropout):
             mask = self._mask_cache = None
         else:
             trace = _graph_capture.get()
@@ -218,11 +220,9 @@ class GPT(nn.Module):
         # Cast the table in parameter order. Casting its transpose would
         # materialize [width, vocab] and leave a strided FP32 leaf gradient,
         # preventing the embedding scatter from reusing the head gradient.
-        weight = self.token_embedding.weight
-        dtype = projection_dtype() if weight.is_cuda else None
-        if (targets is not None and dtype and weight.dtype == lt.float32
+        if (targets is not None and weight.is_cuda and weight.dtype == lt.float32
                 and targets.device == weight.device and os.getenv("LT_VOCAB_LOSS") != "0"):
-            return linear_cross_entropy(hidden.to(dtype=dtype), weight, targets)
+            return linear_cross_entropy(hidden.to(dtype=dtype or lt.float32), weight, targets)
         if dtype is not None:
             weight = weight.to(dtype=dtype)
         logits = hidden @ weight.transpose(0, 1)

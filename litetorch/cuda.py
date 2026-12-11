@@ -77,7 +77,8 @@ def matmul_backend(name):
 
     The default 'native' fuses Linear bias. 'native-split' and 'cublas' share
     an unfused bias kernel. 'hybrid' uses cuBLAS except for mixed-precision
-    GEMMs with M, N or K not divisible by eight. Keep backward in scope.
+    GEMMs with M, N or K not divisible by eight. 'tf32' permits rounding
+    aligned FP32 inputs to TF32 for Tensor Cores. Keep backward in scope.
     """
     _device(0)
     previous = _C.cuda_set_matmul_backend(name)
@@ -85,6 +86,45 @@ def matmul_backend(name):
         yield
     finally:
         _C.cuda_set_matmul_backend(previous)
+
+
+def gemm_plans():
+    """Return this thread's tuned contractions. Strides are in elements."""
+    _device(0)
+    return [dict(device=device, dtype=("float32", "float16", "bfloat16")[dtype],
+                 shape=(m, n, k), strides=(ar, ac, br, bc), bias=bool(bias),
+                 tile=(tm, tn), split_k=split)
+            for device, dtype, m, n, k, ar, ac, br, bc, bias, tm, tn, split in _C.cuda_gemm_plans()]
+
+
+def clear_gemm_cache():
+    """Drop this thread's plans on all CUDA devices."""
+    _device(0)
+    _C.cuda_clear_gemm_cache()
+
+
+def autotune_gemm(step, *, top_k=12, workspace_mib=32):
+    """Run two real warmup steps, ranking uncached shapes then tuning the hottest.
+
+    Optimizer updates in step happen twice. Only GEMMs replay during the search.
+    The workspace limit is per split-K operation. Clear the cache to retune
+    previously selected plans with a different budget.
+    """
+    _device(0)
+    if not isinstance(top_k, int) or not 1 <= top_k <= 2**31 - 1:
+        raise ValueError("top_k must be a positive int32")
+    if not isinstance(workspace_mib, int) or not 0 <= workspace_mib <= 4096:
+        raise ValueError("workspace_mib must be an integer in [0, 4096]")
+    _C.cuda_begin_gemm_tuning()
+    try:
+        step()
+        _C.cuda_rank_gemm_tuning(top_k, workspace_mib)
+        step()
+    except BaseException:
+        _C.cuda_finish_gemm_tuning(False)
+        raise
+    _C.cuda_finish_gemm_tuning(True)
+    return gemm_plans()
 
 
 @contextmanager

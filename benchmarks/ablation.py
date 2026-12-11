@@ -11,6 +11,7 @@ import torch
 import torch.nn.functional as F
 
 import litetorch as lt
+from clownpiece.autograd.flash import use_flash
 from . import source_version
 from .gpt import GPT, GPTConfig, TorchGPT, match_parameters
 
@@ -103,7 +104,13 @@ def run(args):
         print("first step ms", first_ms, flush=True)
         first_loss, first = snapshot(model, loss)
         del loss
-        for _ in range(args.warmup):
+        plans, tuning_ms = [], 0.0
+        if args.tune:
+            start = perf_counter()
+            plans = lt.cuda.autotune_gemm(lambda: step(None))
+            sync()
+            tuning_ms = 1000 * (perf_counter() - start)
+        for _ in range(args.warmup - 2 * args.tune):
             step(None)
         sync()
         (torch.cuda.reset_peak_memory_stats if pytorch else lt.cuda.reset_peak_memory_stats)()
@@ -151,10 +158,11 @@ def run(args):
                 sync()
             attention = [op.key for op in prof.key_averages() if "attention" in op.key]
     execution = None if pytorch else dict(
-        flash=args.precision != "float32" and os.getenv("LT_FLASH") != "0",
+        flash=use_flash(args.precision, 64, 0),
         fused_norm=os.getenv("LT_FUSED_NORM") != "0",
-        vocab_loss=args.precision != "float32" and os.getenv("LT_VOCAB_LOSS") != "0")
-    report = dict(execution=execution, tf32=torch.backends.cuda.matmul.allow_tf32,
+        vocab_loss=os.getenv("LT_VOCAB_LOSS") != "0")
+    report = dict(execution=execution, tf32=args.backend == "tf32" or torch.backends.cuda.matmul.allow_tf32,
+                  gemm_plans=plans, tuning_warmup_ms=tuning_ms,
                   fp16_reduction=str(torch.backends.cuda.matmul.allow_fp16_reduced_precision_reduction),
                   bf16_reduction=str(torch.backends.cuda.matmul.allow_bf16_reduced_precision_reduction),
                   gemm_traces=gemms, attention=attention if pytorch else None, revision=source_version()[0], torch=str(torch.__version__),
@@ -169,18 +177,23 @@ def run(args):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--backend", choices=["torch", "native", "native-split", "cublas", "hybrid"], required=True)
+    parser.add_argument("--backend", choices=["torch", "native", "tf32", "native-split", "cublas", "hybrid"], required=True)
     parser.add_argument("--precision", choices=["float32", "float16", "bfloat16"], required=True)
     parser.add_argument("--mode", choices=["eager", "default", "reduce-overhead",
                                          "max-autotune-no-cudagraphs"], default="eager")
     parser.add_argument("--relaxed", action="store_true", help="Allow TF32 for FP32, or keep default low precision reductions")
     parser.add_argument("--seed", type=int, default=2026)
+    parser.add_argument("--tune", action="store_true", help="Use two warmup steps for native GEMM search")
     parser.add_argument("--warmup", type=int, default=8)
     parser.add_argument("--repeats", type=int, default=31)
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
     if args.backend != "torch" and (args.mode != "eager" or args.relaxed):
         parser.error("Compilation and default-precision reductions apply only to PyTorch")
+    if args.tune and (args.backend != "native" or args.warmup < 2):
+        parser.error("--tune requires native with at least two warmup steps")
+    if args.backend == "tf32" and args.precision != "float32":
+        parser.error("--backend tf32 requires float32")
     if args.warmup < 0 or args.repeats < 1:
         parser.error("Invalid timing counts")
     args.output.parent.mkdir(parents=True, exist_ok=True)

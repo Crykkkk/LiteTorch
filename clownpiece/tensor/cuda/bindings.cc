@@ -50,7 +50,12 @@ struct VocabLoss {
         int cols = table.size(0);
         int64_t pitch = (int64_t(cols) + 63) & ~int64_t(63);
         if (pitch * std::max(x.size(0), x.size(1)) > INT_MAX) pitch = cols;
-        // Fold padding into the AMP cast. Padding never participates in softmax.
+        if (x.type() == DType::Float32 && cols == pitch) {
+            weight = table;
+            scores = at::matmul(x, table.transpose(0, 1));
+            return;
+        }
+        // Padding never participates in softmax.
         weight.emplace(at::shape_t{int(pitch), x.size(1)}, x.type(), x.device());
         weight->narrow(0, 0, cols).copy_(table);
         if (cols < pitch) weight->narrow(0, cols, int(pitch) - cols).fill_(0);
@@ -81,7 +86,7 @@ struct VocabLoss {
 
 std::pair<Tensor, VocabLoss> vocab_loss(const Tensor& x, const Tensor& table, const Tensor& targets) {
     require(x.device().is_cuda() && x.dim() == 2 && x.numel() > 0
-            && (x.type() == DType::Float16 || x.type() == DType::BFloat16)
+            && (x.type() == DType::Float32 || x.type() == DType::Float16 || x.type() == DType::BFloat16)
             && table.device() == x.device() && table.type() == DType::Float32
             && table.dim() == 2 && table.size(0) > 0 && table.size(1) == x.size(1)
             && targets.device() == x.device() && targets.numel() == x.size(0),
@@ -108,6 +113,11 @@ void bind_cuda(py::module_& m) {
     using Release = py::call_guard<py::gil_scoped_release>;
     py::class_<VocabLoss>(m, "_VocabLoss").def("backward", &VocabLoss::backward);
     m.def("cuda_vocab_loss", &vocab_loss, Release());
+    m.def("cuda_begin_gemm_tuning", &gpu::begin_gemm_tuning);
+    m.def("cuda_rank_gemm_tuning", &gpu::rank_gemm_tuning);
+    m.def("cuda_finish_gemm_tuning", &gpu::finish_gemm_tuning);
+    m.def("cuda_clear_gemm_cache", &gpu::clear_gemm_cache);
+    m.def("cuda_gemm_plans", &gpu::gemm_plans);
     m.def("cuda_set_matmul_backend", &gpu::set_matmul_backend);
     m.def("cuda_start_gemm_trace", &gpu::start_gemm_trace);
     m.def("cuda_finish_gemm_trace", &gpu::finish_gemm_trace, Release());
@@ -172,7 +182,7 @@ void bind_cuda(py::module_& m) {
         // A view with an aligned physical row pitch lets both projection gradients
         // use 128-bit loads, even when the vocabulary ends in a partial tile.
         int64_t pitch = (int64_t(cols) + 63) & ~int64_t(63);
-        if (cols < 1024 || x.type() == DType::Float32 || pitch * rows > INT_MAX) pitch = cols;
+        if (cols < 1024 || pitch * rows > INT_MAX) pitch = cols;
         Tensor buffer({rows, int(pitch)}, x.type(), x.device());
         auto dx = pitch == cols ? buffer : buffer.narrow(1, 0, cols);
         gpu::cross_entropy_backward(x, ids, stats, grad.contiguous(), dx);

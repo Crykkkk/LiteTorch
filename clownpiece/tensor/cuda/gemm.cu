@@ -2,6 +2,9 @@
 #include "gemm_control.h"
 #include "runtime.h"
 #include "gemm_kernels.cuh"
+#include "gemm_plan.cuh"
+#include "simt.cuh"
+#include "tf32.cuh"
 
 #include <cublas_v2.h>
 
@@ -293,6 +296,93 @@ void launch_reference(const Tensor& a, const Tensor& b, Tensor& output, const Pr
   }
 }
 
+enum class Backend { Native, Split, Blas, Hybrid, TF32 };
+thread_local Backend backend = Backend::Native;
+thread_local Tuner tuner;
+
+__global__ void merge_parts(const float* parts, const float* bias, float* out, int n, int count, int split) {
+  const int i = int(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (i >= count) return;
+  float sum = parts[i];
+  for (int j = 1; j < split; ++j) sum += parts[i + j * count];
+  out[i] = bias ? sum + bias[i % n] : sum;
+}
+
+template<int M, int N>
+void launch_fp32(const float* a, const float* b, const float* bias, float* out,
+                 const Problem& p, cudaStream_t active) {
+  const auto grid = launch_grid<M, N>(p);
+  auto run = [&](auto left, auto right) {
+    constexpr bool ac = decltype(left)::value, bc = decltype(right)::value;
+    if constexpr (M == 64 && N == 64) {
+      if (backend == Backend::TF32) {
+        tf32_gemm<ac, bc><<<grid.shape, block_threads, 0, active>>>(a, b, bias, out, p, grid.flat);
+        return;
+      }
+    }
+    // For wide NT tiles both operands are contiguous along K. Transposing
+    // them while staging in registers avoids two strided fragment reads.
+    if constexpr (!ac && bc && N == 128)
+      simt_gemm<M, N, ac, bc><<<grid.shape, block_threads, 0, active>>>(a, b, bias, out, p, grid.flat);
+    else
+      fast_simt<M, N, ac, bc><<<grid.shape, block_threads, 0, active>>>(a, b, bias, out, p, grid.flat);
+  };
+  auto select = [&](auto left) {
+    if (p.b.row == 1) run(left, std::true_type{});
+    else run(left, std::false_type{});
+  };
+  if (p.a.row == 1) select(std::true_type{});
+  else select(std::false_type{});
+}
+
+template<class T>
+void dispatch_native(const Tensor& left, const Tensor& right, const T* bias, T* out,
+                     const Problem& p, int count, cudaStream_t active) {
+  const T *a = ptr<T>(left), *b = ptr<T>(right);
+  constexpr bool fp32 = std::is_same_v<T, float>;
+  auto dense = [](const T* data, MatrixStrides s, int rows, int cols) {
+    constexpr int pack = 16 / sizeof(T);
+    return !(reinterpret_cast<uintptr_t>(data) & 15) &&
+           ((s.col == 1 && s.row >= cols && s.row % pack == 0) ||
+            (s.row == 1 && s.col >= rows && s.col % pack == 0));
+  };
+  if (p.batches != 1 || p.m % 64 || p.n % 64 || p.k % (fp32 ? 16 : 32) ||
+      !dense(a, p.a, p.m, p.k) || !dense(b, p.b, p.k, p.n) || (reinterpret_cast<uintptr_t>(out) & 15))
+    return launch_native(a, b, bias, out, p, count, active);
+
+  auto launch = [&](Plan plan) {
+    if constexpr (fp32) {
+      Problem part = p;
+      std::optional<Tensor> workspace;
+      if (plan.split > 1) {
+        // Treat K partitions as independent batches, then add bias once.
+        part.k /= plan.split;
+        part.batches = plan.split;
+        part.axes = 1;
+        part.batch[0] = {plan.split, part.k * p.a.col, part.k * p.b.row};
+        workspace.emplace(shape_t{plan.split, p.m, p.n}, DType::Float32, left.device());
+      }
+      float* dst = workspace ? ptr<float>(*workspace) : out;
+      auto fn = plan.m == 128 ? launch_fp32<128, 64> :
+                plan.n == 128 ? launch_fp32<64, 128> : launch_fp32<64, 64>;
+      fn(a, b, workspace ? nullptr : bias, dst, part, active);
+      if (workspace)
+        merge_parts<<<blocks(count, 256), 256, 0, active>>>(dst, bias, out, p.n, count, plan.split);
+    } else {
+      if (plan.n == 128) launch_layouts<T, 64, 128>(a, b, bias, out, p, active);
+      else launch_layouts<T, 64, 64>(a, b, bias, out, p, active);
+    }
+    check_launch("CUDA tiled GEMM");
+  };
+  if (fp32 && backend == Backend::TF32) return launch({64, 64});
+  const bool wide = p.n % 128 == 0 && count / 8192 >= (fp32 ? 192 : 384);
+  const Plan plan{64, wide ? 128 : 64};
+  if (backend != Backend::Native || (tuner.phase == Tuner::Idle && tuner.cache.empty())) return launch(plan);
+  Key key{left.device().index(), int(left.type()), p.m, p.n, p.k,
+          p.a.row, p.a.col, p.b.row, p.b.col, int(bias != nullptr)};
+  tuner.run(key, left.device(), plan, launch);
+}
+
 template <bool Reference, typename T>
 void gemm_of_type(const Tensor& a, const Tensor& b, const Tensor* bias, Tensor& output) {
   const int count = output.numel();
@@ -311,7 +401,7 @@ void gemm_of_type(const Tensor& a, const Tensor& b, const Tensor* bias, Tensor& 
   }
   const Problem p = gemm_problem(a, b, count);
   if constexpr (Reference) launch_reference<T>(a, b, output, p, active);
-  else launch_native(ptr<T>(a), ptr<T>(b), bias_data, out, p, count, active);
+  else dispatch_native(a, b, bias_data, out, p, count, active);
 }
 
 template <bool Reference>
@@ -323,9 +413,6 @@ void gemm_dispatch(const Tensor& a, const Tensor& b, const Tensor* bias, Tensor&
     default: throw std::invalid_argument("CUDA GEMM expects float32, float16 or bfloat16");
   }
 }
-
-enum class Backend { Native, Split, Blas, Hybrid };
-thread_local Backend backend = Backend::Native;
 
 struct Record {
   Event begin, end;
@@ -356,7 +443,7 @@ void selected_gemm(const Tensor& a, const Tensor& b, const Tensor* bias, Tensor&
                      double(bias != nullptr), double(blas), 0.0};
     record.begin.record();
   }
-  if (backend == Backend::Native) {
+  if (backend == Backend::Native || backend == Backend::TF32) {
     gemm_dispatch<false>(a, b, bias, output);
   } else {
     // Both split modes round the product to the output dtype before
@@ -382,17 +469,50 @@ void selected_gemm(const Tensor& a, const Tensor& b, const Tensor* bias, Tensor&
 
 std::string set_matmul_backend(const std::string& name) {
   const char* previous = backend == Backend::Native ? "native" :
+                         backend == Backend::TF32 ? "tf32" :
                          backend == Backend::Split ? "native-split" :
                          backend == Backend::Hybrid ? "hybrid" : "cublas";
   if (name == "native") backend = Backend::Native;
+  else if (name == "tf32") backend = Backend::TF32;
   else if (name == "native-split") backend = Backend::Split;
   else if (name == "cublas") backend = Backend::Blas;
   else if (name == "hybrid") backend = Backend::Hybrid;
-  else throw std::invalid_argument("Expected native, native-split, cublas or hybrid");
+  else throw std::invalid_argument("Expected native, tf32, native-split, cublas or hybrid");
   return previous;
 }
 
+void begin_gemm_tuning() {
+  if (tracing || tuner.phase != Tuner::Idle || backend != Backend::Native)
+    throw std::logic_error("GEMM tuning requires an idle native backend");
+  tuner.phase = Tuner::Profile;
+}
+
+void rank_gemm_tuning(int limit, int mib) {
+  if (limit < 1 || mib < 0 || mib > 4096) throw std::invalid_argument("Invalid GEMM search bounds");
+  tuner.rank(limit, mib);
+}
+
+void finish_gemm_tuning(bool commit) { tuner.finish(commit); }
+
+void clear_gemm_cache() {
+  if (tuner.phase != Tuner::Idle) throw std::logic_error("GEMM tuning is active");
+  tuner.cache.clear();
+}
+
+std::vector<std::array<int, 13>> gemm_plans() {
+  std::vector<std::array<int, 13>> rows;
+  for (const auto& [key, plan] : tuner.cache) {
+    auto& row = rows.emplace_back();
+    std::copy(key.begin(), key.end(), row.begin());
+    row[10] = plan.m;
+    row[11] = plan.n;
+    row[12] = plan.split;
+  }
+  return rows;
+}
+
 void start_gemm_trace() {
+  if (tuner.phase != Tuner::Idle) throw std::logic_error("GEMM tuning is active");
   if (tracing) throw std::logic_error("A GEMM trace is already active");
   records.clear();
   tracing = true;

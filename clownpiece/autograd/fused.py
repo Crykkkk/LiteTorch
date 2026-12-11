@@ -49,7 +49,7 @@ class VocabLoss(_CudaFunction):
 
 
 def linear_cross_entropy(x, weight, targets):
-    """Mean cross entropy for a low-precision input and a tied FP32 table."""
+    """Mean cross entropy for CUDA projections with a tied FP32 table."""
     trace = _graph_capture.get()
     if trace is not None:
         return trace.call("linear_cross_entropy", linear_cross_entropy, (x, weight, targets), {})

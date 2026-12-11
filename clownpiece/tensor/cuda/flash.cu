@@ -266,6 +266,15 @@ __global__ void attention(const T* qkv, const T* dy, float* lse, const float* de
 }
 
 template<class T, int D>
+Tensor launch_delta(const Tensor& out, const Tensor& dy, const Tensor& lse, cudaStream_t queue) {
+    auto delta = lse.empty_like();
+    row_delta<T, D><<<(lse.numel() + threads / 32 - 1) / (threads / 32), threads, 0, queue>>>(
+        ptr<T>(out), ptr<T>(dy), ptr<float>(delta), lse.numel());
+    check_launch("flash attention row delta");
+    return delta;
+}
+
+template<class T, int D>
 void launch(const Tensor& x, Tensor& dst, const Tensor& lse, const Tensor* out, const Tensor* dy) {
     auto queue = stream(x.device());
     int length = x.size(1), heads = x.size(3), tiles = (length + rows - 1) / rows;
@@ -276,10 +285,7 @@ void launch(const Tensor& x, Tensor& dst, const Tensor& lse, const Tensor* out, 
         check_launch("flash attention");
         return;
     }
-    auto delta = lse.empty_like();
-    row_delta<T, D><<<(lse.numel() + threads / 32 - 1) / (threads / 32), threads, 0, queue>>>(
-        ptr<T>(*out), ptr<T>(*dy), ptr<float>(delta), lse.numel());
-    check_launch("flash attention row delta");
+    auto delta = launch_delta<T, D>(*out, *dy, lse, queue);
     attention<T, D, GradQ><<<blocks, threads, 0, queue>>>(
         ptr<T>(x), ptr<T>(*dy), ptr<float>(lse), ptr<float>(delta), ptr<T>(dst), length, heads, tiles);
     check_launch("flash attention dQ");
@@ -289,6 +295,15 @@ void launch(const Tensor& x, Tensor& dst, const Tensor& lse, const Tensor* out, 
 }
 
 void dispatch(const Tensor& x, Tensor& dst, const Tensor& lse, const Tensor* out, const Tensor* dy) {
+    if (x.type() == DType::Float32) {
+        if (dy) {
+            auto delta = launch_delta<float, 64>(*out, *dy, lse, stream(x.device()));
+            launch_flash_fp32(x, dst, lse, dy, &delta);
+        } else {
+            launch_flash_fp32(x, dst, lse, nullptr, nullptr);
+        }
+        return;
+    }
     auto fn = x.type() == DType::Float16
         ? (x.size(4) == 64 ? launch<__half, 64> : launch<__half, 128>)
         : (x.size(4) == 64 ? launch<__nv_bfloat16, 64> : launch<__nv_bfloat16, 128>);

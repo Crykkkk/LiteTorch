@@ -24,6 +24,8 @@ def summarize(folder):
                       tokens_per_second=1024000 / row["p50_ms"], first_ms=row["first_ms"],
                       peak_mib=row["peak_bytes"] / 2**20,
                       stages_ms=np.median(row["stages_ms"], axis=0).tolist())
+        if row.get("gemm_plans"):
+            result.update(gemm_plans=row["gemm_plans"], tuning_warmup_ms=row["tuning_warmup_ms"])
         # Every GPT-2 Small parameter has at least 256 elements. The runner
         # takes 256 values each from its gradient and updated weight.
         with np.load(base.with_suffix(".npz")) as expected, np.load(path.with_suffix(".npz")) as actual:

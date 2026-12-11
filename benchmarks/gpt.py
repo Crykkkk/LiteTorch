@@ -156,7 +156,7 @@ class TrainingPair:
         tokens, targets = self.candidate_inputs
         amp = lt.autocast(self.precision) if self.precision != "float32" else nullcontext()
         with amp:
-            if self.precision != "float32":
+            if tokens.is_cuda:
                 # Exercise exactly the private loss path used in the timed step.
                 # A separate untimed forward exposes its deterministic inputs.
                 if capture:
@@ -285,6 +285,7 @@ def main():
     parser.add_argument("--torch-attention", choices=("explicit", "sdpa"), default="explicit",
                         help="Use explicit PyTorch attention or its scaled_dot_product_attention dispatcher")
     parser.add_argument("--torch-sgd", choices=("single", "fused"), default="single")
+    parser.add_argument("--tune", action="store_true", help="Spend two warmup steps tuning CUDA GEMMs")
     parser.add_argument("--check-only", action="store_true")
     parser.add_argument("--replay", action="store_true", help="capture and replay the LiteTorch forward")
     parser.add_argument("--trace", type=Path, help="write a separate native backward trace for the first step")
@@ -311,6 +312,8 @@ def main():
         parser.error("Sequence length must not exceed block_size")
     cuda = device_info.type == "cuda"
     device = f"cuda:{device_info.index or 0}" if cuda else "cpu"
+    if args.tune and (not cuda or args.warmup < 2 or args.check_only):
+        parser.error("--tune requires CUDA timing with at least two warmup steps")
     if not cuda and args.precision != "float32":
         parser.error("Mixed precision requires a CUDA device")
     if cuda:
@@ -343,13 +346,12 @@ def main():
     if args.replay:
         pair.forward = lt.compile(pair.model)
         # Keep capture out of steady-state samples even for zero warmups.
-        # The FP32 verification call also exposes hidden states. AMP verifies
-        # the same loss-only signature used for timing.
+        # CUDA uses the same loss-only signature for verification and timing.
         if cuda:
             lt.cuda.synchronize(device)
         start = time.perf_counter_ns()
         with (lt.autocast(args.precision) if args.precision != "float32" else nullcontext()):
-            signatures = ([dict(targets=pair.candidate_inputs[1])] if args.precision != "float32"
+            signatures = ([dict(targets=pair.candidate_inputs[1])] if cuda
                           else [dict(return_hidden=True), dict(return_hidden=False)])
             for kwargs in signatures:
                 pair.forward(pair.candidate_inputs[0], **kwargs)
@@ -367,7 +369,11 @@ def main():
                                         indent=2, allow_nan=False) + "\n")
     results = {}
     if not args.check_only:
-        results = measure(pair, device, args.warmup, args.repeats,
+        if args.tune:
+            metadata["gemm_plans"] = lt.cuda.autotune_gemm(pair.candidate_step)
+            for _ in range(2):
+                pair.reference_step()
+        results = measure(pair, device, args.warmup - 2 * args.tune, args.repeats,
                           args.batch_size * args.sequence_length)
         verification["after_timing"] = pair.verify_step()
         for name, stats in results.items():

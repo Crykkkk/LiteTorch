@@ -60,3 +60,86 @@ def test_hybrid_switches_only_misaligned_half_contractions():
             for k in (32, 33):
                 lt.ones([16, k], device="cuda", dtype=dtype) @ lt.ones([k, 16], device="cuda", dtype=dtype)
     assert [r[5] for r in rows] == [1, 0, 1, 0, 1, 1]
+
+
+@pytest.fixture
+def empty_plans():
+    lt.cuda.clear_gemm_cache()
+    yield
+    lt.cuda.clear_gemm_cache()
+
+
+@pytest.mark.parametrize("transpose_a,transpose_b", [(False, False), (False, True), (True, False), (True, True)])
+def test_tiled_fp32_and_explicit_tf32(empty_plans, transpose_a, transpose_b):
+    rng = np.random.default_rng(919)
+
+    def operand(rows, cols, transpose):
+        data = rng.standard_normal((cols, rows) if transpose else (rows, cols), dtype=np.float32)
+        x = lt.from_numpy(data, device="cuda")
+        return (x.transpose(0, 1), data.T) if transpose else (x, data)
+
+    a, u = operand(128, 4096, transpose_a)
+    b, v = operand(4096, 128, transpose_b)
+    ref = u.astype(np.float64) @ v
+    results = []
+    plans = lt.cuda.autotune_gemm(lambda: results.append(a @ b), workspace_mib=1)
+    assert len(results) == 2 and len(plans) == 1
+    assert plans[0]["shape"] == (128, 128, 4096)
+    for y in results:
+        assert np.linalg.norm(y.numpy() - ref) / np.linalg.norm(ref) < 3e-6
+    with lt.cuda.matmul_backend("tf32"):
+        y = (a @ b).numpy()
+        err = np.linalg.norm(y - ref) / np.linalg.norm(ref)
+        assert 1e-4 < err < 5e-4
+    np.testing.assert_array_equal((a @ b).numpy(), results[-1].numpy())
+
+
+@pytest.mark.parametrize("dtype", [lt.float32, lt.float16, lt.bfloat16])
+def test_plans_key_layout_and_filter_ineligible(empty_plans, dtype):
+    x = lt.randn([128, 128], device="cuda", dtype=dtype)
+    shifted = lt.ones([128 * 128 + 1], device="cuda", dtype=dtype)[1:].view([128, 128])
+
+    def step():
+        x @ x
+        x @ x.transpose(0, 1)
+        shifted @ shifted
+        x[:127] @ x
+    assert len(lt.cuda.autotune_gemm(step, top_k=1)) == 1
+    plans = lt.cuda.autotune_gemm(step, workspace_mib=0)
+    assert len(plans) == len({p["strides"] for p in plans}) == 2
+    assert all(p["dtype"] == dtype and p["split_k"] == 1 for p in plans)
+    with ThreadPoolExecutor(1) as executor:
+        assert executor.submit(lt.cuda.gemm_plans).result() == []
+    np.testing.assert_array_equal((shifted @ shifted).to(dtype=lt.float32).numpy(), 128)
+
+
+def test_tuning_rollback_and_bias(empty_plans):
+    x = lt.randn([128, 4096], device="cuda")
+    layer = lt.nn.Linear(4096, 128).cuda()
+    calls = []
+
+    def fail():
+        calls.append(layer(x))
+        if len(calls) == 2:
+            raise RuntimeError("abort")
+    with pytest.raises(RuntimeError, match="abort"):
+        lt.cuda.autotune_gemm(fail)
+    assert len(calls) == 2 and lt.cuda.gemm_plans() == []
+    with lt.cuda.matmul_backend("cublas"):
+        expected = layer(x).numpy()
+        with pytest.raises(RuntimeError):
+            lt.cuda.autotune_gemm(fail)
+    plans = lt.cuda.autotune_gemm(lambda: layer(x), workspace_mib=0)
+    assert plans[0]["bias"] and plans[0]["split_k"] == 1
+    for y in (*calls, layer(x)):
+        np.testing.assert_allclose(y.numpy(), expected, atol=1e-5, rtol=1e-5)
+
+
+def test_tf32_falls_back_on_unaligned_input(empty_plans):
+    x = lt.randn([128 * 128 + 1], device="cuda")[1:].view([128, 128])
+    expected = (x @ x).numpy()
+    with lt.cuda.matmul_backend("tf32"):
+        np.testing.assert_array_equal((x @ x).numpy(), expected)
+    with pytest.raises(ValueError):
+        lt.cuda.autotune_gemm(lambda: None, workspace_mib=-1)
+    assert lt.cuda.gemm_plans() == []

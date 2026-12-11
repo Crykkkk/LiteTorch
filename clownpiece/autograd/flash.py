@@ -7,8 +7,9 @@ from .cuda import _CudaFunction, _wrap
 
 
 def use_flash(dtype, head_dim, dropout):
-    return (dtype in ("float16", "bfloat16") and head_dim in (64, 128)
-            and not dropout and os.getenv("LT_FLASH") != "0"
+    supported = ((dtype in ("float16", "bfloat16") and head_dim in (64, 128))
+                 or (dtype == "float32" and head_dim == 64))
+    return (supported and not dropout and os.getenv("LT_FLASH") != "0"
             and hasattr(cp, "cuda_flash_attention"))
 
 

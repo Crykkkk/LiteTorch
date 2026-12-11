@@ -10,16 +10,19 @@ using at::Tensor;
 at::shape_t check_qkv(const Tensor& x) {
     if (!x.device().is_cuda() || !x.is_contiguous() || !x.numel() || x.dim() != 5
         || x.size(2) != 3 || (x.size(4) != 64 && x.size(4) != 128)
-        || (x.type() != DType::Float16 && x.type() != DType::BFloat16)) {
+        || (x.type() != DType::Float16 && x.type() != DType::BFloat16
+            && (x.type() != DType::Float32 || x.size(4) != 64))) {
         throw std::invalid_argument(
-            "Flash attention expects contiguous CUDA FP16/BF16 [B,S,3,H,D], D=64 or 128");
+            "Flash attention expects contiguous CUDA [B,S,3,H,D] with "
+            "FP16/BF16 D=64 or 128, or FP32 D=64");
     }
     return {x.size(0), x.size(1), x.size(3)};
 }
 
 // An otherwise contiguous slice can start between 16-byte copy boundaries.
 Tensor aligned(const Tensor& x) {
-    return x.get_offset() % 8 == 0 ? x : x.clone();
+    int elements = x.type() == DType::Float32 ? 4 : 8;
+    return x.get_offset() % elements == 0 ? x : x.clone();
 }
 }  // namespace
 
