@@ -74,14 +74,19 @@ class TokenDataset:
             if tokens.size <= block_size:
                 raise ValueError(f"{split} requires at least {block_size + 1} tokens")
 
-    def sample(self, split: str, rng: np.random.Generator, batch_size: int,
-               block_size: int, vocab_size: int, *, device: str = "cpu"):
+    def windows(self, split: str, rng: np.random.Generator, batch_size: int,
+                block_size: int, vocab_size: int):
         tokens = self._splits[split]
         starts = rng.integers(tokens.size - block_size, size=batch_size)
         windows = tokens[starts[:, None] + np.arange(block_size + 1)]
         if windows.min() < 0 or windows.max() >= vocab_size:
             raise ValueError(f"{split} contains token IDs outside [0, {vocab_size})")
 
+        return windows
+
+    def sample(self, split: str, rng: np.random.Generator, batch_size: int,
+               block_size: int, vocab_size: int, *, device: str = "cpu"):
+        windows = self.windows(split, rng, batch_size, block_size, vocab_size)
         inputs = lt.from_numpy(np.ascontiguousarray(windows[:, :-1], dtype=np.int32))
         targets = lt.from_numpy(np.ascontiguousarray(windows[:, 1:], dtype=np.int32))
         return inputs.to(device, non_blocking=True), targets.to(device, non_blocking=True)
@@ -112,12 +117,13 @@ class TrainConfig:
     eval_batches: int = 4
     initial_loss_scale: float = 32768.0
     loss_scale_growth_interval: int = 2000
+    sequence_length: int = 0  # zero selects the full position table
 
     def __post_init__(self):
         for name in ("batch_size", "grad_accum", "eval_batches", "loss_scale_growth_interval"):
             if type(getattr(self, name)) is not int or getattr(self, name) <= 0:
                 raise ValueError(f"{name} must be a positive integer")
-        for name in ("seed", "eval_every"):
+        for name in ("seed", "eval_every", "sequence_length"):
             if type(getattr(self, name)) is not int or getattr(self, name) < 0:
                 raise ValueError(f"{name} must be a non-negative integer")
         for name in ("lr", "weight_decay", "grad_clip"):
@@ -155,19 +161,22 @@ class Trainer:
     """Single-device GPT trainer. Each recorded step consumes a full effective batch."""
 
     def __init__(self, model_config: GPTConfig, config: TrainConfig, dataset: TokenDataset,
-                 *, device: str = "cpu", cuda_graph: bool = False):
+                 *, device: str = "cpu", cuda_graph: bool = False, graph_optimizer: bool = False):
         if device == "cuda":
             device = "cuda:0"
         if device != "cpu" and not device.startswith("cuda:"):
             raise ValueError("device must be cpu, cuda, or cuda:N")
         if device == "cpu" and config.dtype != lt.float32:
             raise ValueError("Mixed-precision projections require CUDA")
-        dataset.validate_length(model_config.block_size)
+        self.sequence_length = config.sequence_length or model_config.block_size
+        if self.sequence_length > model_config.block_size:
+            raise ValueError("sequence_length exceeds model block_size")
+        dataset.validate_length(self.sequence_length)
         self.model = GPT(model_config, seed=config.seed, device=device)
-        # Replay deterministic forward/backward only. AdamW step counters,
-        # clipping, nonfinite checks and loss scaling remain live on the host.
+        # The optional AdamW tail assumes a single FP32/BF16 microbatch.
+        self.graph_optimizer = graph_optimizer
         self.graph_step = (lt.cuda.GPTStep(self.model, precision=config.dtype)
-                           if cuda_graph and device.startswith("cuda:") and config.grad_accum == 1
+                           if (cuda_graph or graph_optimizer) and device.startswith("cuda:") and config.grad_accum == 1
                            and not model_config.dropout and config.dtype != lt.float16 else None)
         self.config = config
         self.dataset = dataset
@@ -204,7 +213,7 @@ class Trainer:
     def _batch(self, split):
         cfg = self.model.config
         return self.dataset.sample(split, self._rngs[split], self.config.batch_size,
-                                   cfg.block_size, cfg.vocab_size, device=self.device)
+                                   self.sequence_length, cfg.vocab_size, device=self.device)
 
     def _batch_loss(self, split: str):
         x, y = self._batch(split)
@@ -239,7 +248,11 @@ class Trainer:
         try:
             for _ in range(self.config.grad_accum):
                 if self.graph_step is not None:
-                    losses.append(self.graph_step(*self._batch("train")))
+                    adam = (self._optimizer, self.config) if self.graph_optimizer else None
+                    result = self.graph_step._run(*self._batch("train"), adam)
+                    if isinstance(result, tuple):
+                        return self._record_step(start, *result, scale, True)
+                    losses.append(result)
                     continue
                 loss = self._batch_loss("train")
                 losses.append(lt.Tensor(loss, requires_grad=False))
@@ -287,11 +300,14 @@ class Trainer:
             self._optimizer.zero_grad()
 
         self._synchronize()
+        return self._record_step(start, mean_loss, grad_norm, scale, finite)
+
+    def _record_step(self, start, mean_loss, grad_norm, scale, finite):
         result = TrainStep(
             step=self.step + 1,
             loss=mean_loss if math.isfinite(mean_loss) else None,
             seconds=perf_counter() - start,
-            tokens=self.config.batch_size * self.config.grad_accum * self.model.config.block_size,
+            tokens=self.config.batch_size * self.config.grad_accum * self.sequence_length,
             grad_norm=grad_norm if math.isfinite(grad_norm) else None,
             loss_scale=scale,
             updated=finite,
@@ -315,7 +331,7 @@ class Trainer:
             if not math.isfinite(loss):
                 raise FloatingPointError("Evaluation produced a non-finite loss")
             result = EvalStep(self.step, loss, perf_counter() - start,
-                              batches * self.config.batch_size * self.model.config.block_size)
+                              batches * self.config.batch_size * self.sequence_length)
             self.eval_history.append(result)
             return result
         finally:
@@ -433,6 +449,8 @@ class Trainer:
             self.model.load_state_dict(model_state)
         self.model.set_rng_state(model_rng)
         self._optimizer.zero_grad()
+        if self.graph_step and self.graph_optimizer:
+            self.graph_step.clear()  # the incoming checkpoint owns new moment storage
         self._optimizer.state = adam_state
         self._rngs = rngs
         self._loss_scale, self._finite_steps = scale, finite_steps
@@ -494,12 +512,14 @@ def main(argv=None):
             parser.add_argument(option, choices=(lt.float32, lt.float16, lt.bfloat16))
         else:
             help_text = {
+                "sequence_length": "training and validation window length (0 uses full context)",
                 "eval_every": "validate every N steps, or 0 to disable",
                 "grad_clip": "clip global gradient norm, or 0 to disable",
                 "grad_accum": "microbatches per training step",
             }.get(field.name)
             parser.add_argument(option, type=type(field.default), help=help_text)
     parser.add_argument("--cuda-graph", action="store_true", help="Replay eligible CUDA forward and backward passes")
+    parser.add_argument("--graph-optimizer", action="store_true", help="Capture eligible AdamW updates with forward/backward")
     args = parser.parse_args(argv)
     model_options = {f.name: getattr(args, f.name) for f in fields(GPTConfig)
                      if getattr(args, f.name) is not None}
@@ -535,7 +555,8 @@ def main(argv=None):
             dataset = TokenDataset.from_directory(directory, token_dtype or "uint16")
         else:
             dataset = TokenDataset.synthetic(model_config)
-        trainer = Trainer(model_config, config, dataset, device=device or "cpu", cuda_graph=args.cuda_graph)
+        trainer = Trainer(model_config, config, dataset, device=device or "cpu", cuda_graph=args.cuda_graph,
+                          graph_optimizer=args.graph_optimizer)
         if args.resume:
             trainer.load_checkpoint(args.resume)
         if args.steps < trainer.step:

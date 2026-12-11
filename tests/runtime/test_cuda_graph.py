@@ -166,3 +166,58 @@ def test_repeated_embedding_indices(count):
         np.testing.assert_array_equal(table.weight.grad.numpy(), ref)
     else:
         np.testing.assert_allclose(table.weight.grad.numpy(), ref, atol=5e-5, rtol=1e-5)
+
+
+@pytest.mark.parametrize("dtype,clip", [(lt.bfloat16, 0.03), (lt.float32, 0.)])
+def test_full_adamw_replay(dtype, clip, tmp_path):
+    cfg = config()
+    data = TokenDataset.synthetic(cfg)
+    train = TrainConfig(dtype=dtype, sequence_length=57, batch_size=2, grad_clip=clip,
+                        beta1=0.86, beta2=0.98, weight_decay=0.2, seed=71)
+    a, b = (Trainer(cfg, train, data, device="cuda", cuda_graph=True, graph_optimizer=v)
+            for v in (True, False))
+    path = tmp_path / "resume.zip"
+    for i in range(6):
+        if i == 3:
+            a.save_checkpoint(path)
+            a.train_step()
+            a.load_checkpoint(path)
+        if i == 4:
+            with lt.cuda.matmul_backend("cublas"):
+                ra, rb = a.train_step(), b.train_step()
+        else:
+            ra, rb = a.train_step(), b.train_step()
+        assert ra.step == rb.step == i + 1 and ra.tokens == 114
+        np.testing.assert_allclose([ra.loss, ra.grad_norm], [rb.loss, rb.grad_norm], rtol=1e-5)
+        for p, q in zip(a.model.parameters(), b.model.parameters()):
+            np.testing.assert_allclose(p.numpy(), q.numpy(), atol=2e-7, rtol=1e-5)
+            m, n = a._optimizer.state[p.param_id], b._optimizer.state[q.param_id]
+            assert m["step"] == n["step"] == ra.step
+            for key in ("exp_avg", "exp_avg_sq"):
+                np.testing.assert_allclose(m[key].numpy(), n[key].numpy(), atol=1e-7, rtol=1e-5)
+    stats = a.graph_step.stats()
+    assert (stats["replays"], stats["captures"], stats["fallbacks"]) == (6, 2, 1)
+
+
+def test_full_adamw_nonfinite_is_atomic():
+    cfg = config()
+    a = Trainer(cfg, TrainConfig(batch_size=1), TokenDataset.synthetic(cfg),
+                device="cuda", graph_optimizer=True)
+    a.train_step()
+    p = a.model.ln_f.weight
+    clean = p.numpy().copy()
+    with lt.no_grad():
+        p.copy_(lt.from_numpy(np.full_like(clean, np.nan), device="cuda"))
+    observed = list(a.model.parameters())
+    for m in a._optimizer.state.values():
+        observed.extend([m["exp_avg"], m["exp_avg_sq"]])
+    before = [(t.numpy().copy(), t._impl.version) for t in observed]
+    with pytest.raises(FloatingPointError):
+        a.train_step()
+    for t, (values, version) in zip(observed, before):
+        np.testing.assert_array_equal(t.numpy(), values)
+        assert t._impl.version == version
+    assert all(m["step"] == 1 for m in a._optimizer.state.values())
+    with lt.no_grad():
+        p.copy_(lt.from_numpy(clean, device="cuda"))
+    assert a.train_step().step == 2

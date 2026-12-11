@@ -359,22 +359,30 @@ __global__ void ce_backward(const T* x, const int* ids, const float2* stats, con
     }
 }
 
-__global__ void norm_partials(const float* x, float* out, unsigned n, float scale) {
+template<class T>
+__global__ void norm_partials(const T* x, float* out, unsigned n, float scale) {
     unsigned i = blockIdx.x * threads + threadIdx.x;
     float sum = 0;
     for (; i < n; i += gridDim.x * threads) {
-        float v = x[i] * scale;
+        float v = float(x[i]) * scale;
         sum = fmaf(v, v, sum);
     }
     sum = block_sum(sum);
     if (!threadIdx.x) out[blockIdx.x] = sum;
 }
 
-__global__ void adamw_kernel(float* p, const float* g, float* m, float* v,
-                             unsigned n, AdamWOptions opt) {
+template<class T>
+__global__ void adamw_kernel(float* p, const T* g, float* m, float* v,
+                             unsigned n, AdamWOptions opt, const float* control) {
+    if (control) {
+        opt.grad_scale = control[2];
+        if (opt.grad_scale < 0) return;  // invalid loss/norm, leave all three tensors intact
+        opt.correction1 = control[3];
+        opt.correction2 = control[4];
+    }
     unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n) return;
-    float grad = g[i] * opt.grad_scale;
+    float grad = float(g[i]) * opt.grad_scale;
     float mean = fmaf(opt.beta1, m[i], opt.alpha1 * grad);
     float variance = fmaf(opt.beta2, v[i], opt.alpha2 * (grad * grad));
     m[i] = mean;
@@ -442,8 +450,11 @@ Tensor squared_norm(const std::vector<Tensor>& gradients, float scale) {
     int offset = 0;
     for (const Tensor& x : gradients) {
         if (!x.numel()) continue;
-        norm_partials<<<blocks(x), threads, 0, queue>>>(ptr<float>(x),
-            ptr<float>(partials) + offset, x.numel(), scale);
+        floating_type(x.type(), [&](auto* tag) {
+            using T = std::remove_pointer_t<decltype(tag)>;
+            norm_partials<<<blocks(x), threads, 0, queue>>>(ptr<T>(x),
+                ptr<float>(partials) + offset, x.numel(), scale);
+        });
         offset += blocks(x);
     }
     loss_reduce<float, false><<<1, threads, 0, queue>>>(ptr<float>(partials), nullptr,
@@ -452,12 +463,16 @@ Tensor squared_norm(const std::vector<Tensor>& gradients, float scale) {
     return total;
 }
 
-void adamw(const Tensor& p, const Tensor& g, const Tensor& m, const Tensor& v, AdamWOptions options) {
+void adamw(const Tensor& p, const Tensor& g, const Tensor& m, const Tensor& v, AdamWOptions options,
+           const Tensor* control) {
     if (!p.numel()) return;
     auto queue = stream(p.device());
     unsigned blocks = (unsigned(p.numel()) + threads - 1) / threads;
-    adamw_kernel<<<blocks, threads, 0, queue>>>(ptr<float>(p), ptr<float>(g), ptr<float>(m),
-                                              ptr<float>(v), p.numel(), options);
+    floating_type(g.type(), [&](auto* tag) {
+        using T = std::remove_pointer_t<decltype(tag)>;
+        adamw_kernel<<<blocks, threads, 0, queue>>>(ptr<float>(p), ptr<T>(g), ptr<float>(m),
+            ptr<float>(v), p.numel(), options, control ? ptr<float>(*control) : nullptr);
+    });
     check_launch("AdamW");
 }
 

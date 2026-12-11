@@ -1,4 +1,4 @@
-"""Single-slot CUDA Graph for deterministic GPT forward, backward and optional SGD."""
+"""Single-slot GPT training graph with optional SGD or Trainer-owned AdamW."""
 from threading import Lock
 from time import perf_counter
 import math
@@ -7,7 +7,7 @@ from clownpiece import tensor_impl as cp
 from clownpiece.autograd import is_grad_enabled, no_grad
 from clownpiece.autograd.flash import use_flash
 from clownpiece.amp import autocast
-from clownpiece.tensor import Tensor, empty
+from clownpiece.tensor import Tensor, empty, zeros_like
 
 
 class GPTStep:
@@ -32,7 +32,7 @@ class GPTStep:
         self._lock = Lock()
         self._graph = self._key = None
         self._mask = None
-        self._refs = self._outputs = ()
+        self._refs = self._outputs = self._moments = ()
         self.captures = self.replays = self.fallbacks = 0
         self.capture_ms = 0.0
 
@@ -40,7 +40,7 @@ class GPTStep:
         with self._lock:
             self._graph = self._key = None
             self._mask = None
-            self._refs = self._outputs = ()
+            self._refs = self._outputs = self._moments = ()
 
     def stats(self):
         details = self._graph.stats() if self._graph else (0, 0, 0, 0, 0)
@@ -55,7 +55,7 @@ class GPTStep:
         loss.backward(retain_graph=False)
         return Tensor(loss, requires_grad=False)
 
-    def _capture(self, tokens, params):
+    def _capture(self, tokens, params, adam):
         start = perf_counter()
         model = self.model
         length = tokens.shape[1]
@@ -66,8 +66,24 @@ class GPTStep:
         x, y = (empty(tokens.shape, device=tokens.device, dtype="int32") for _ in range(2))
         inputs = [x._impl, y._impl, model._positions[:length]._impl]
         outputs = []
+        # Allocate moments before capture on the execution stream. Commit new
+        # state to the optimizer only after the first valid, finite update.
+        moments = []
+        if adam:
+            optimizer, cfg = adam
+            for p in params:
+                state = optimizer.state.get(p.param_id)
+                if state is None:
+                    state = dict(step=0, exp_avg=zeros_like(p), exp_avg_sq=zeros_like(p))
+                moments.append(state)
+            if any(m["step"] != moments[0]["step"] for m in moments):
+                raise RuntimeError("Inconsistent AdamW step counters")
 
         def record():
+            if adam:
+                cp._capture_adamw([s["exp_avg"]._impl for s in moments],
+                                  [s["exp_avg_sq"]._impl for s in moments],
+                                  cfg.lr, cfg.beta1, cfg.beta2, cfg.weight_decay, cfg.grad_clip)
             loss = self._backward(x, y)
             outputs.extend([loss, *(p.grad for p in params)])
             return [t._impl for t in outputs]
@@ -78,11 +94,14 @@ class GPTStep:
             for p in params:
                 p.grad = None
         self._mask = model._mask_cache  # keep the recorded mask alive across eager fallbacks
-        self._outputs = outputs
+        self._outputs, self._moments = outputs, moments
         self.capture_ms += 1000 * (perf_counter() - start)
         self.captures += 1
 
     def __call__(self, tokens, targets):
+        return self._run(tokens, targets)
+
+    def _run(self, tokens, targets, adam=None):
         if not is_grad_enabled():
             raise RuntimeError("GPTStep needs gradient tracking")
         with self._lock:
@@ -94,9 +113,14 @@ class GPTStep:
             # Tensor equality is elementwise. Pin and compare actual storage
             # wrappers by identity so replacement cannot replay stale pointers.
             refs = (model._positions._impl, *(p._impl for p in params))
-            key = (tuple(tokens.shape), tokens.device, self.precision, self.lr, self.fuse_sgd, state)
+            key = (tuple(tokens.shape), tokens.device, self.precision, self.lr, self.fuse_sgd, state, adam)
             changed = (len(refs) != len(self._refs) or
                        any(a is not b for a, b in zip(refs, self._refs)))
+            if adam and self._moments:
+                # A failed first launch followed by an eager step can replace
+                # the provisional moments. Never resume on detached storage.
+                changed |= any(m["step"] != self._moments[0]["step"] or adam[0].state.get(p.param_id, m) is not m
+                               for p, m in zip(params, self._moments))
             eligible = (cp.cuda_graph_ready() and model.training and state is not None and tokens.dim() == 2
                         and tokens.shape == targets.shape and tokens.device == targets.device
                         and tokens.is_cuda and tokens.dtype in ("int32", "int64")
@@ -112,9 +136,19 @@ class GPTStep:
                 return loss
 
             if not self._graph:
-                self._capture(tokens, params)
+                self._capture(tokens, params, adam)
                 self._key, self._refs = key, refs
-            self._graph.replay(tokens._impl, targets._impl)
+            if adam:
+                step = self._moments[0]["step"] + 1
+                loss, norm = self._graph.replay(tokens._impl, targets._impl, step)
+                self.replays += 1
+                if not math.isfinite(loss) or not math.isfinite(norm):
+                    raise FloatingPointError("Training produced non-finite loss or gradients")
+                for p, m in zip(params, self._moments):
+                    m["step"] = step
+                    adam[0].state[p.param_id] = m
+                return loss, norm
+            self._graph.replay(tokens._impl, targets._impl, 0)
             self.replays += 1
             for p, grad in zip(params, self._outputs[1:]):
                 p.grad = grad

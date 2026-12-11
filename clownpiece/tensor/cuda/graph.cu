@@ -1,6 +1,8 @@
 #include "graph.h"
 #include "common.cuh"
 #include "runtime.h"
+#include "training.h"
+#include <cmath>
 #include <map>
 #include <unordered_set>
 
@@ -70,11 +72,62 @@ struct Arena final : Allocator {
     void clear() override { throw std::logic_error("Cannot trim pool during capture"); }
 };
 
+struct Adam {
+    std::vector<Tensor> first, second;
+    double lr, beta1, beta2, decay, clip;
+    Tensor control;  // loss, global norm, clip factor, two bias corrections
+};
+
+__global__ void corrections(float* control, float first, float second) {
+    control[3] = first;
+    control[4] = second;
+}
+
+__global__ void clip_factor(const float* loss, const float* squared, double clip, float* control) {
+    float norm = sqrtf(*squared);
+    control[0] = *loss;
+    control[1] = norm;
+    control[2] = !isfinite(*loss) || !isfinite(norm) ? -1.f :
+                 (clip > 0 && norm > clip ? float(clip / norm) : 1.f);
+}
+
+void record_update(const Adam& a, const std::vector<Tensor>& weights, const std::vector<Tensor>& outputs) {
+    if (a.first.size() != weights.size() || a.second.size() != weights.size() ||
+        outputs[0].numel() != 1 || outputs[0].type() != DType::Float32 ||
+        outputs[0].device() != weights[0].device())
+        throw std::invalid_argument("Invalid AdamW graph operands");
+    std::unordered_set<void*> unique;
+    std::vector<Tensor> grads;
+    for (size_t i = 0; i < weights.size(); ++i) {
+        const auto& w = weights[i];
+        for (auto* t : {&w, &outputs[i + 1], &a.first[i], &a.second[i]}) {
+            const bool compact = t == &outputs[i + 1] && t->type() == DType::BFloat16;
+            if (t->device() != w.device() || (!compact && t->type() != DType::Float32) || !t->is_contiguous() ||
+                t->get_shape() != w.get_shape() || !unique.insert(t->get_storage().raw()).second)
+                throw std::invalid_argument("AdamW graph requires distinct dense FP32 tensors");
+        }
+        grads.push_back(outputs[i + 1]);
+    }
+    auto sum = squared_norm(grads, 1.f);
+    clip_factor<<<1, 1, 0, stream(sum.device())>>>(ptr<float>(outputs[0]), ptr<float>(sum),
+                                                 a.clip, ptr<float>(a.control));
+    check_launch("AdamW gradient clipping");
+    for (size_t i = 0; i < weights.size(); ++i) {
+        const auto& w = weights[i];
+        adamw(w, grads[i], a.first[i], a.second[i],
+              {float(a.beta1), float(a.beta2), float(1 - a.beta1), float(1 - a.beta2),
+               0, 0, 1.e-8f, float(a.lr), w.dim() >= 2 ? float(1 - a.lr * a.decay) : 1.f, 1.f},
+              &a.control);
+    }
+}
+
 struct Recording {
     Device device;
     Arena& arena;
     std::vector<GraphInput>& inputs;
     std::optional<float> lr;
+    std::optional<Adam>& adam;
+    const Tensor& control;
     std::unordered_set<void*> fused;
     cudaStream_t stream = nullptr;
 };
@@ -85,6 +138,12 @@ void check_device(Device d) {
 }
 
 }  // namespace
+
+void capture_adamw(const std::vector<Tensor>& first, const std::vector<Tensor>& second,
+                   double lr, double beta1, double beta2, double decay, double clip) {
+    if (!current || current->adam || current->lr) throw std::logic_error("Unexpected AdamW capture");
+    current->adam.emplace(Adam{first, second, lr, beta1, beta2, decay, clip, current->control});
+}
 
 Allocator* recording_allocator(Device d) {
     check_device(d);
@@ -110,11 +169,22 @@ __global__ void cast_update(float* weight, const T* grad, float* out, int n, flo
         fmaf(alpha, g.x, w.x), fmaf(alpha, g.y, w.y), fmaf(alpha, g.z, w.z), fmaf(alpha, g.w, w.w));
 }
 
+bool deferred_cast(const Tensor& w) {
+    return current && current->adam && current->fused.count(w.get_storage().raw());
+}
+
 std::optional<Tensor> capture_cast_update(const Tensor& w, const Tensor& g) {
-    if (!current || !current->lr || w.type() != DType::Float32 || g.type() == DType::Float32 ||
+    if (!current || (!current->lr && !current->adam) || w.type() != DType::Float32 || g.type() == DType::Float32 ||
         is_integer(g.type()) || w.device() != current->device || w.device() != g.device() ||
         w.get_shape() != g.get_shape() || !w.is_contiguous() || !g.is_contiguous() ||
         w.get_offset() || w.numel() % 4 || !w.numel()) return {};
+    // No public .grad escapes Trainer. Keep the already-rounded BF16
+    // gradient until the norm and moment kernels consume it in FP32.
+    if (current->adam) {
+        if (g.type() != DType::BFloat16) return {};
+        current->fused.insert(w.get_storage().raw());
+        return g;
+    }
     Tensor out = w.empty_like();
     auto run = [&](auto* src) {
         cast_update<<<(unsigned(w.numel()) + 1023) / 1024, 256, 0, current->stream>>>(
@@ -151,6 +221,7 @@ struct StepGraph::State {
     cudaGraphExec_t exec = nullptr;
     size_t nodes = 0, fused = 0;
     bool update = false;
+    std::optional<Adam> adam;
 
     explicit State(Device d) : device(d), arena(d), status({1}, DType::Int32, d) {}
     ~State() {
@@ -173,7 +244,10 @@ StepGraph::StepGraph(const std::vector<Tensor>& inputs, const std::vector<Tensor
     }
     s.weights = weights;
     s.update = lr.has_value();
-    Recording rec{device, s.arena, s.inputs, fuse ? lr : std::nullopt};
+    // Corrections are written BEFORE replay, so this is a live-in buffer.
+    // A late allocation in the capture arena may alias a forward temporary.
+    Tensor control({5}, DType::Float32, device);
+    Recording rec{device, s.arena, s.inputs, fuse ? lr : std::nullopt, s.adam, control};
     cudaGraph_t graph = nullptr;
     check(cudaStreamCreateWithFlags(&rec.stream, cudaStreamNonBlocking), "create capture stream");
     bool recording = false;
@@ -189,9 +263,13 @@ StepGraph::StepGraph(const std::vector<Tensor>& inputs, const std::vector<Tensor
             const auto& w = weights[i];
             const auto& g = s.outputs[i + 1];
             if (w.device() != device || g.device() != device || w.type() != DType::Float32 ||
-                g.type() != w.type() || g.get_shape() != w.get_shape())
+                (g.type() != w.type() && !deferred_cast(w)) || g.get_shape() != w.get_shape())
                 throw std::invalid_argument("Invalid captured SGD operands");
             if (lr && !rec.fused.count(w.get_storage().raw())) add_scaled(w, g, -*lr);
+        }
+        if (s.adam) {
+            if (lr) throw std::invalid_argument("Cannot capture two optimizers");
+            record_update(*s.adam, weights, s.outputs);
         }
         for (const auto& input : s.inputs)
             if (!input.extent) throw std::logic_error("Unused graph input");
@@ -212,15 +290,33 @@ StepGraph::StepGraph(const std::vector<Tensor>& inputs, const std::vector<Tensor
     cudaStreamDestroy(rec.stream);
 }
 
-void StepGraph::replay(const Tensor& x, const Tensor& y) {
+std::pair<float, float> StepGraph::replay(const Tensor& x, const Tensor& y, int64_t step) {
     auto& s = *state;
     auto inputs = s.inputs;
     inputs[0].source = x;
     inputs[1].source = y;
     pack_inputs(inputs, s.status);
-    check(cudaGraphLaunch(s.exec, stream(s.device)), "replay training step");
+    auto queue = stream(s.device);
+    if (s.adam) {
+        if (step <= 0) throw std::invalid_argument("Invalid AdamW step");
+        const auto& a = *s.adam;
+        corrections<<<1, 1, 0, queue>>>(ptr<float>(a.control), float(1 - std::pow(a.beta1, step)),
+                                        float(1 - std::pow(a.beta2, step)));
+        check_launch("AdamW bias correction");
+    }
+    check(cudaGraphLaunch(s.exec, queue), "replay training step");
     for (const auto& t : s.outputs) t.get_storage().mark_written();
     if (s.update) for (const auto& w : s.weights) w.get_storage().mark_written();
+    if (!s.adam) return {};
+    const auto& a = *s.adam;
+    float metrics[2];
+    check(cudaMemcpyAsync(metrics, ptr<float>(a.control), sizeof(metrics), cudaMemcpyDeviceToHost, queue),
+          "read AdamW metrics");
+    check(cudaStreamSynchronize(queue), "finish AdamW step");
+    if (std::isfinite(metrics[0]) && std::isfinite(metrics[1]))
+        for (const auto* tensors : {&std::as_const(s.weights), &a.first, &a.second})
+            for (const auto& t : *tensors) t.get_storage().mark_written();
+    return {metrics[0], metrics[1]};
 }
 
 std::vector<size_t> StepGraph::stats() const {

@@ -111,6 +111,7 @@ void bind_cuda(py::module_& m) {
     namespace gpu = at::cuda;
     using Release = py::call_guard<py::gil_scoped_release>;
     m.def("cuda_graph_ready", &gpu::graph_backend_ready);
+    m.def("_capture_adamw", &gpu::capture_adamw);
     py::class_<gpu::StepGraph>(m, "_CudaStepGraph")
         .def(py::init([](const std::vector<Tensor>& inputs, const std::vector<Tensor>& weights,
                          std::optional<float> lr, bool fuse, py::function record) {

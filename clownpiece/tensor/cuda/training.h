@@ -15,6 +15,7 @@ Tensor squared_norm(const std::vector<Tensor>& gradients, float scale);
 struct AdamWOptions {
     float beta1, beta2, alpha1, alpha2, correction1, correction2, eps, lr, decay, grad_scale;
 };
-void adamw(const Tensor& p, const Tensor& g, const Tensor& m, const Tensor& v, AdamWOptions options);
+void adamw(const Tensor& p, const Tensor& g, const Tensor& m, const Tensor& v, AdamWOptions options,
+           const Tensor* control = nullptr);
 
 }  // namespace at::cuda

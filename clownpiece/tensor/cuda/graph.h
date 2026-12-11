@@ -12,9 +12,15 @@ struct GraphInput {
 };
 void pack_inputs(const std::vector<GraphInput>& inputs, const Tensor& status);
 std::optional<Tensor> capture_cast_update(const Tensor& weight, const Tensor& grad);
+bool deferred_cast(const Tensor& weight);
 bool capture_indices(const Tensor& source, int extent, Tensor& ids);
 Allocator* recording_allocator(Device device);
 void* recording_stream(Device device);
+
+// The trainer binds persistent FP32 moments once. The bias corrections are
+// refreshed at launch, including after an eager fallback or checkpoint load.
+void capture_adamw(const std::vector<Tensor>& first, const std::vector<Tensor>& second,
+                   double lr, double beta1, double beta2, double decay, double clip);
 
 class StepGraph {
     struct State;
@@ -22,7 +28,7 @@ class StepGraph {
  public:
     StepGraph(const std::vector<Tensor>& inputs, const std::vector<Tensor>& weights,
               std::optional<float> lr, bool fuse, const std::function<std::vector<Tensor>()>& backward);
-    void replay(const Tensor& x, const Tensor& y);
+    std::pair<float, float> replay(const Tensor& x, const Tensor& y, int64_t step);
     std::vector<size_t> stats() const;
 };
 
