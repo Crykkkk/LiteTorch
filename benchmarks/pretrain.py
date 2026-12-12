@@ -23,8 +23,8 @@ from .gpt import TorchGPT, match_parameters
 
 class Corpus(TokenDataset):
     """Audit the actual host windows, including next-token targets, on both paths."""
-    def __init__(self, raw):
-        tokens = np.frombuffer(raw, dtype=np.uint8)
+    def __init__(self, raw, encoding="bytes"):
+        tokens = np.frombuffer(raw, dtype={"bytes": "u1", "gpt2": "<u2"}[encoding])
         split = len(tokens) * 9 // 10
         super().__init__(tokens[:split], tokens[split:])
         self.hashes = {k: hashlib.sha256() for k in self._splits}
@@ -44,7 +44,7 @@ def fingerprint(model):
 
 
 class Reference:
-    def __init__(self, model, cfg, dataset, device, compile_model):
+    def __init__(self, model, cfg, dataset, device, compile_model, *, capture=False):
         self.cfg, self.dataset, self.device = cfg, dataset, device
         self.model = TorchGPT(model).to(device)
         for block in self.model.blocks:
@@ -54,11 +54,13 @@ class Reference:
         groups = [dict(params=[p for p in self.params if (p.ndim >= 2) == decay],
                        weight_decay=cfg.weight_decay if decay else 0.0) for decay in (True, False)]
         self.optimizer = torch.optim.AdamW(groups, lr=cfg.lr, betas=(cfg.beta1, cfg.beta2),
-                                            fused=device == "cuda")
+                                            fused=device == "cuda", capturable=capture)
         self.train_rng = np.random.default_rng(np.random.SeedSequence(cfg.seed).spawn(1)[0])
         self.vocab = model.vocab_size
-        self.objective = (torch.compile(self.loss, mode="reduce-overhead", fullgraph=True,
-                                        dynamic=False) if compile_model else self.loss)
+        # With an outer graph, avoid capturing a second graph inside Inductor.
+        options = ({"options": {"triton.cudagraphs": False}} if capture else {"mode": "reduce-overhead"})
+        self.objective = (torch.compile(self.loss, fullgraph=True, dynamic=False, **options)
+                          if compile_model else self.loss)
 
     def loss(self, x, y):
         return F.cross_entropy(self.model(x).flatten(0, 1).float(), y.flatten())
@@ -97,6 +99,62 @@ class Reference:
             self.model.train()
 
 
+class GraphReference(Reference):
+    """Warm up on real updates, then replay one compiled forward/backward and fused AdamW."""
+    warmup = 3
+
+    def __init__(self, model, cfg, dataset, device, compile_model=True):
+        super().__init__(model, cfg, dataset, device, compile_model, capture=True)
+        self.inputs = tuple(torch.empty((cfg.batch_size, cfg.sequence_length), dtype=torch.long, device=device)
+                            for _ in range(2))
+        self.stream = torch.cuda.Stream()
+        self.stream.wait_stream(torch.cuda.current_stream())
+        self.graph = None
+        self.steps = self.replays = 0
+
+    def _step(self):
+        self.optimizer.zero_grad(set_to_none=True)
+        with self.amp():
+            loss = self.objective(*self.inputs)
+        loss.backward()
+        norm = torch.linalg.vector_norm(torch.stack(torch._foreach_norm([p.grad for p in self.params])))
+        metrics = torch.stack((loss.detach(), norm))
+        # Use the fused optimizer's AMP hooks. A nonfinite step leaves moments,
+        # weights and device step counters unchanged. No CPU branch mid-graph.
+        self.optimizer.found_inf = (~torch.isfinite(metrics).all()).float()
+        if self.cfg.grad_clip:
+            self.optimizer.grad_scale = (norm / self.cfg.grad_clip).clamp_min(1.)
+        self.optimizer.step()
+        return metrics
+
+    def train(self):
+        with torch.cuda.stream(self.stream):
+            for dst, src in zip(self.inputs, self.batch("train", self.train_rng)):
+                dst.copy_(src)
+            if self.steps < self.warmup:
+                metrics = self._step()
+            else:
+                if self.graph is None:
+                    self.graph = torch.cuda.CUDAGraph()
+                    with torch.cuda.graph(self.graph, stream=self.stream):
+                        self.metrics = self._step()
+                self.graph.replay()
+                self.replays += 1
+                metrics = self.metrics
+            values = metrics.tolist()
+        if not all(map(math.isfinite, values)):
+            raise FloatingPointError("Non-finite loss or gradient norm")
+        self.steps += 1
+        return values
+
+    def stats(self):
+        counters = torch.stack([self.optimizer.state[p]["step"] for p in self.params])
+        if (self.graph is None or self.replays != self.steps - self.warmup
+                or not (counters == self.steps).all().item()):
+            raise AssertionError("Incomplete PyTorch graph or skipped optimizer updates")
+        return dict(captures=1, warmup_updates=self.warmup, replays=self.replays, fallbacks=0)
+
+
 def run(args):
     cuda = args.device == "cuda"
     native = args.backend.startswith("lt")
@@ -117,7 +175,8 @@ def run(args):
                       dtype=lt.bfloat16 if cuda else lt.float32, eval_every=args.interval,
                       eval_batches=args.windows)
     raw = args.data.read_bytes()
-    dataset = Corpus(raw)
+    encoding = getattr(args, "encoding", "bytes")
+    dataset = Corpus(raw, encoding)
     dataset.validate_length(length)
     sync = (lt.cuda.synchronize if native else torch.cuda.synchronize) if cuda else lambda: None
     if native:
@@ -134,13 +193,18 @@ def run(args):
             runner._rngs["val"] = rng
             return runner.evaluate().loss
     else:
-        runner = Reference(model, cfg, dataset, args.device, args.backend == "compile")
+        if args.backend == "torch-graph":
+            if args.warmup <= GraphReference.warmup:
+                raise ValueError("Warmup must include graph capture")
+            runner = GraphReference(model, cfg, dataset, args.device)
+        else:
+            runner = Reference(model, cfg, dataset, args.device, args.backend == "compile")
         train, validate = runner.train, runner.validate
     revision, dirty = source_version()
     meta = dict(revision=revision, dirty=dirty, device=args.device, torch=str(torch.__version__),
                 gpu=torch.cuda.get_device_name() if cuda else None,
                 model=asdict(model), params=sum(math.prod(p.shape) for p in runner.model.parameters()),
-                config=asdict(cfg), data_sha256=hashlib.sha256(raw).hexdigest(),
+                config=asdict(cfg), encoding=encoding, data_sha256=hashlib.sha256(raw).hexdigest(),
                 init_sha256=fingerprint(runner.model), steps=args.steps, warmup=args.warmup,
                 val_seed=2027)
     if cuda:
@@ -175,6 +239,8 @@ def run(args):
         stats["graph"] = runner.graph_step.stats()
         if stats["graph"]["replays"] != args.steps or stats["graph"]["fallbacks"]:
             raise AssertionError("Incomplete graph coverage")
+    if args.backend == "torch-graph":
+        stats["graph"] = runner.stats()
     return dict(backend=args.backend, metadata=meta, summary=stats, train=train_rows, val=val_rows,
                 train_columns=["loss", "grad_norm", "ms"],
                 val_columns=["step", "loss", "elapsed_s", "eval_s"])
@@ -184,11 +250,13 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--data", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)
-    parser.add_argument("--backend", choices=["lt", "lt-graph", "lt-full", "eager", "compile"], required=True)
+    parser.add_argument("--encoding", choices=["bytes", "gpt2"], default="bytes",
+                        help="gpt2 reads pre-tokenized little-endian uint16 IDs")
+    parser.add_argument("--backend", choices=["lt", "lt-graph", "lt-full", "eager", "compile", "torch-graph"], required=True)
     parser.add_argument("--optimizer", choices=["adamw", "muon"], default="adamw")
     parser.add_argument("--lr", type=float, default=1e-4, help="AdamW learning rate (also used for Muon auxiliary parameters)")
     parser.add_argument("--muon-lr", type=float, default=0.006)
-    parser.add_argument("--profile", choices=["tiny", "mini", "gpt2"], default="gpt2")
+    parser.add_argument("--profile", choices=["tiny", "mini", "gpt2", "gpt2-medium"], default="gpt2")
     parser.add_argument("--device", choices=["cpu", "cuda"], default="cuda")
     parser.add_argument("--seed", type=int, default=2026)
     parser.add_argument("--batch", type=int, default=1)
@@ -204,7 +272,7 @@ def main():
         parser.error("Invalid seed, warmup or output path")
     args.output.parent.mkdir(exist_ok=True, parents=True)
     cache = os.environ.get("TORCHINDUCTOR_CACHE_DIR")
-    fresh = bool(args.backend == "compile" and cache and
+    fresh = bool(args.backend in ("compile", "torch-graph") and cache and
                  (not Path(cache).exists() or not any(Path(cache).iterdir())))
     monitor = None
     log = args.output.with_suffix(".gpu.csv")

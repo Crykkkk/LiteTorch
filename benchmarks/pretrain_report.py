@@ -52,9 +52,11 @@ def check_run(row, *, cold=True):
         raise ValueError("Summary does not match raw samples")
     if val[-1, 2] + 1e-6 < samples[:, 2].sum() / 1000 + val[:, 3].sum():
         raise ValueError("Inconsistent elapsed time")
-    if row["backend"] in ("lt-full", "lt-graph"):
+    if row["backend"] in ("lt-full", "lt-graph", "torch-graph"):
         g = s["graph"]
-        if g["captures"] != 1 or g["replays"] != n or g["fallbacks"]:
+        pre = 3 if row["backend"] == "torch-graph" else 0
+        if (g["captures"] != 1 or g["replays"] != n - pre or g["fallbacks"]
+                or g.get("warmup_updates", 0) != pre or pre >= m["warmup"]):
             raise ValueError("Incomplete replay")
     if row["backend"] == "compile" and row["fresh_cache"] != cold:
         raise ValueError("Unexpected Inductor cache state")

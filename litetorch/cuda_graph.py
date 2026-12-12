@@ -2,9 +2,10 @@
 from threading import Lock
 from time import perf_counter
 import math
+import os
 
 from clownpiece import tensor_impl as cp
-from clownpiece.autograd import is_grad_enabled, no_grad
+from clownpiece.autograd import engine, is_grad_enabled, no_grad
 from clownpiece.autograd.flash import use_flash
 from clownpiece.amp import autocast
 from clownpiece.tensor import Tensor, empty, zeros_like
@@ -43,10 +44,11 @@ class GPTStep:
             self._refs = self._outputs = self._moments = ()
 
     def stats(self):
-        details = self._graph.stats() if self._graph else (0, 0, 0, 0, 0)
+        details = self._graph.stats() if self._graph else (0,) * 7
         return dict(captures=self.captures, replays=self.replays, fallbacks=self.fallbacks,
                     capture_ms=self.capture_ms, nodes=details[0], arena_bytes=details[1],
-                    blocks=details[2], allocation_requests=details[3], fused_updates=details[4])
+                    blocks=details[2], allocation_requests=details[3], fused_updates=details[4],
+                    recycled_weights=details[5], grouped_vectors=details[6])
 
     def _backward(self, x, y):
         mixed = self.precision != "float32"
@@ -69,9 +71,17 @@ class GPTStep:
         # Allocate moments before capture on the execution stream. Commit new
         # state to the optimizer only after the first valid, finite update.
         moments = []
+        recycle = []
         if adam:
             optimizer, cfg = adam
             names = {p.param_id: name for name, p in model.named_parameters()}
+            # Only GPT's private Linear matrices have a single cast followed
+            # by dX then dW. Embeddings (including the tied head) stay FP32.
+            if (engine.native_enabled and self.precision == "bfloat16" and cfg.optimizer == "adamw"
+                    and os.getenv("LT_RECYCLE_WEIGHTS") != "0"):
+                recycle = [i for i, p in enumerate(params) if names[p.param_id].startswith("blocks.")
+                           and p.dim() == 2 and math.prod(p.shape) % 4 == 0
+                           and not p._impl.storage_offset and p._impl.is_contiguous()]
             for p in params:
                 state = optimizer.state.get(p.param_id)
                 if state is None:
@@ -86,7 +96,7 @@ class GPTStep:
                 cp._capture_adamw([s["momentum" if "momentum" in s else "exp_avg"]._impl for s in moments],
                                   [s["exp_avg_sq"]._impl if "exp_avg_sq" in s else None for s in moments],
                                   cfg.lr, cfg.beta1, cfg.beta2, cfg.weight_decay, cfg.grad_clip,
-                                  cfg.muon_lr, cfg.muon_momentum)
+                                  cfg.muon_lr, cfg.muon_momentum, recycle, os.getenv("LT_GROUP_VECTORS") != "0")
             loss = self._backward(x, y)
             outputs.extend([loss, *(p.grad for p in params)])
             return [t._impl for t in outputs]

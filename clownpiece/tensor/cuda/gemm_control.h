@@ -18,5 +18,6 @@ std::vector<std::array<int, 13>> gemm_plans();
 void start_gemm_trace();
 std::vector<std::array<double, 7>> finish_gemm_trace();
 void native_gemm(const Tensor& a, const Tensor& b, Tensor& output);
+Tensor vocab_weight_grad(const Tensor& dz, const Tensor& x);
 
 }  // namespace at::cuda

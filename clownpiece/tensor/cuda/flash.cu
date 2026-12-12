@@ -129,16 +129,25 @@ __device__ __forceinline__ void store(const Tile<D>& acc, T* dst, int stride,
 template<int N, int D>
 __device__ __forceinline__ void online(Tile<N>& p, Tile<D>& out, int row, int start,
                                        float (&maximum)[2], float (&sum)[2], float scale) {
+    // Every panel before the diagonal is fully visible to this warp.
+    if (start + N > (row & ~15)) {
+        #pragma unroll
+        for (int n = 0; n < N / 8; ++n) {
+            #pragma unroll
+            for (int t = 0; t < 4; ++t)
+                if (start + n * 8 + (threadIdx.x % 4) * 2 + t % 2 > row + (t / 2) * 8)
+                    p.x[n][t] = -CUDART_INF_F;
+        }
+    }
     #pragma unroll
     for (int i = 0; i < 2; ++i) {
         float m = maximum[i];
         #pragma unroll
         for (int n = 0; n < N / 8; ++n) {
-            int col = start + n * 8 + 2 * (threadIdx.x % 4);
             #pragma unroll
             for (int j = 0; j < 2; ++j) {
                 auto& score = p.x[n][2 * i + j];
-                score = col + j <= row + 8 * i ? score * scale : -CUDART_INF_F;
+                score *= scale;
                 m = fmaxf(m, score);
             }
         }
@@ -185,14 +194,15 @@ __global__ void row_delta(const T* out, const T* dy, float* delta, int count) {
 // P^T and dS^T are born in registers and no block needs an atomic add.
 template<class T, int D, Pass pass>
 __global__ void attention(const T* qkv, const T* dy, float* lse, const float* delta,
-                          T* dst, int length, int heads, int tiles) {
+                          T* dst, int length, int heads, int tiles, int groups) {
     constexpr bool kv = pass == GradKV;
     constexpr int N = (pass == Forward ? 4096 : 2048) / D;
     constexpr float scale = D == 64 ? 0.125f : 0.08838834764831844f;
     constexpr float scale2 = scale * 1.4426950408889634f;
     __shared__ Panel<N, D> panels[2][2];
 
-    int bh = blockIdx.x / tiles, tile = blockIdx.x % tiles;
+    // Launch the longest causal ranges across heads first, for all three passes.
+    int bh = blockIdx.x % groups, tile = blockIdx.x / groups;
     int base = (bh / heads) * length * heads, head = bh % heads;
     int first = (kv ? tile : tiles - 1 - tile) * rows;
     int row = first + (threadIdx.x / 32) * 16 + (threadIdx.x % 32) / 4;
@@ -278,19 +288,19 @@ template<class T, int D>
 void launch(const Tensor& x, Tensor& dst, const Tensor& lse, const Tensor* out, const Tensor* dy) {
     auto queue = stream(x.device());
     int length = x.size(1), heads = x.size(3), tiles = (length + rows - 1) / rows;
-    int blocks = x.size(0) * heads * tiles;
+    int groups = x.size(0) * heads, blocks = groups * tiles;
     if (!dy) {
         attention<T, D, Forward><<<blocks, threads, 0, queue>>>(
-            ptr<T>(x), nullptr, ptr<float>(lse), nullptr, ptr<T>(dst), length, heads, tiles);
+            ptr<T>(x), nullptr, ptr<float>(lse), nullptr, ptr<T>(dst), length, heads, tiles, groups);
         check_launch("flash attention");
         return;
     }
     auto delta = launch_delta<T, D>(*out, *dy, lse, queue);
     attention<T, D, GradQ><<<blocks, threads, 0, queue>>>(
-        ptr<T>(x), ptr<T>(*dy), ptr<float>(lse), ptr<float>(delta), ptr<T>(dst), length, heads, tiles);
+        ptr<T>(x), ptr<T>(*dy), ptr<float>(lse), ptr<float>(delta), ptr<T>(dst), length, heads, tiles, groups);
     check_launch("flash attention dQ");
     attention<T, D, GradKV><<<blocks, threads, 0, queue>>>(
-        ptr<T>(x), ptr<T>(*dy), ptr<float>(lse), ptr<float>(delta), ptr<T>(dst), length, heads, tiles);
+        ptr<T>(x), ptr<T>(*dy), ptr<float>(lse), ptr<float>(delta), ptr<T>(dst), length, heads, tiles, groups);
     check_launch("flash attention dK/dV");
 }
 

@@ -200,9 +200,10 @@ def test_full_adamw_replay(dtype, clip, tmp_path):
 
 
 @pytest.mark.parametrize("optimizer", ["adamw", "muon"])
-def test_full_optimizer_nonfinite_is_atomic(optimizer):
+@pytest.mark.parametrize("dtype", [lt.float32, lt.bfloat16])
+def test_full_optimizer_nonfinite_is_atomic(optimizer, dtype):
     cfg = config()
-    a = Trainer(cfg, TrainConfig(batch_size=1, optimizer=optimizer), TokenDataset.synthetic(cfg),
+    a = Trainer(cfg, TrainConfig(batch_size=1, optimizer=optimizer, dtype=dtype), TokenDataset.synthetic(cfg),
                 device="cuda", graph_optimizer=True)
     a.train_step()
     p = a.model.ln_f.weight
@@ -222,6 +223,52 @@ def test_full_optimizer_nonfinite_is_atomic(optimizer):
     with lt.no_grad():
         p.copy_(lt.from_numpy(clean, device="cuda"))
     assert a.train_step().step == 2
+
+
+def test_recycled_projections_survive_edits_and_failed_updates(monkeypatch):
+    # Cross a descriptor batch boundary. The last batch includes both
+    # compact BF16 biases and FP32 LayerNorm parameters.
+    model = GPTConfig(vocab_size=257, block_size=64, n_layer=9, n_head=2, n_embd=128)
+    cfg = TrainConfig(batch_size=1, dtype=lt.bfloat16, grad_clip=.03)
+    data = TokenDataset.synthetic(model)
+    fast, plain = (Trainer(model, cfg, data, device="cuda", graph_optimizer=True) for _ in range(2))
+    for key in ("LT_GROUP_VECTORS", "LT_RECYCLE_WEIGHTS"):
+        monkeypatch.setenv(key, "1")
+    a = fast.train_step()
+    with monkeypatch.context() as env:
+        for key in ("LT_GROUP_VECTORS", "LT_RECYCLE_WEIGHTS"):
+            env.setenv(key, "0")
+        b = plain.train_step()
+    assert (a.loss, a.grad_norm) == (b.loss, b.grad_norm)
+    stats = fast.graph_step.stats()
+    assert stats["grouped_vectors"] == 74
+    if lt.autograd.engine.native_enabled:
+        assert stats["recycled_weights"] == 36
+        assert plain.graph_step.stats()["nodes"] - stats["nodes"] == 36 + 2 * (74 - 2)
+    for runner in (fast, plain):
+        with lt.no_grad():
+            p = runner.model.blocks[1].fc.weight
+            p.add_(lt.ones_like(p), alpha=0.001)
+    a, b = fast.train_step(), plain.train_step()
+    assert (a.loss, a.grad_norm) == (b.loss, b.grad_norm)
+    for runner in (fast, plain):
+        with lt.no_grad():
+            ln = runner.model.ln_f.weight
+            old = ln.clone()
+            ln.copy_(lt.from_numpy(np.full(ln.shape, np.nan, np.float32), device="cuda"))
+        with pytest.raises(FloatingPointError):
+            runner.train_step()
+        with lt.no_grad():
+            ln.copy_(old)
+    for _ in range(3):
+        a, b = fast.train_step(), plain.train_step()
+        assert (a.loss, a.grad_norm) == (b.loss, b.grad_norm)
+    assert fast.graph_step.stats()["captures"] == 1
+    for p, q in zip(fast.model.parameters(), plain.model.parameters()):
+        np.testing.assert_array_equal(p.numpy(), q.numpy())
+        for key in ("exp_avg", "exp_avg_sq"):
+            np.testing.assert_array_equal(fast._optimizer.state[p.param_id][key].numpy(),
+                                          plain._optimizer.state[q.param_id][key].numpy())
 
 
 def test_muon_matrix_direction_and_resume(tmp_path):

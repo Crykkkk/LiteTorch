@@ -1,6 +1,7 @@
 #include "autograd.h"
 #ifdef LT_WITH_CUDA
 #include "cuda/ops.h"
+#include "cuda/graph.h"
 #endif
 #include <numeric>
 
@@ -194,7 +195,13 @@ Tensor Rule::forward(const std::vector<Tensor>& args) {
             saved.emplace_back(ids);
             return out;
         }
-        case Op::Cast: return convert(x, device, dtype, non_blocking);
+        case Op::Cast:
+#ifdef LT_WITH_CUDA
+            if (dtype == DType::BFloat16 && device == x.device() && x.dim() == 2) {
+                if (auto w = cuda::projection_buffer(x)) return *w;
+            }
+#endif
+            return convert(x, device, dtype, non_blocking);
         case Op::LayerNorm: return layer_norm(args, dims[0], scalar, this);
         case Op::GELU: return gelu(x, this);
     }
@@ -252,7 +259,16 @@ Grads Rule::backward(const Tensor& grad) const {
         case Op::MatMul: return matmul_backward(*this, grad);
         case Op::Linear:
             if (needs(0)) result[0] = matmul(matrix(grad), first()).view(x.shape);
-            if (needs(1)) result[1] = projection_dw(last(), grad);
+            if (needs(1)) {
+#ifdef LT_WITH_CUDA
+                // dX was the last reader of this private BF16 weight.
+                if (needs(0) && cuda::recycled_buffer(first())) {
+                    result[1] = first();
+                    cuda::gemm(matrix(grad).transpose(0, 1), matrix(last()), *result[1]);
+                } else
+#endif
+                result[1] = projection_dw(last(), grad);
+            }
             if (needs(2)) result[2] = matrix(grad).sum(0);
             break;
         case Op::Neg: result[0] = -grad; break;

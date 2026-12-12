@@ -186,3 +186,26 @@ def test_constant_residual_and_saved_version():
         total.copy_(lt.ones_like(total))
     with pytest.raises(RuntimeError, match="modified"):
         y.sum().backward()
+
+
+def test_bf16_head_writes_rounded_fp32_gradient():
+    # Full K and output tiles, padded vocabulary, arbitrary incoming scale.
+    # Trace forces the unfused dW + cast path without changing the inputs.
+    rng = np.random.default_rng(908)
+    x, _ = inputs(rng, (2, 32, 128), lt.bfloat16)
+    table, _ = inputs(rng, (1037, 128), lt.float32)
+    ids = lt.from_numpy(rng.integers(1037, size=(2, 32)), device="cuda")
+
+    def evaluate():
+        table.grad = x.grad = None
+        loss = linear_cross_entropy(x, table, ids)
+        (loss * 2.375).backward(retain_graph=False)
+        assert table.grad.dtype == lt.float32
+        return loss.item(), host(x.grad), host(table.grad)
+
+    fast = evaluate()
+    with lt.cuda.gemm_trace() as calls:
+        ordinary = evaluate()
+    assert len(calls) == 3
+    for a, b in zip(fast, ordinary):
+        np.testing.assert_array_equal(a, b)

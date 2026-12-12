@@ -72,12 +72,23 @@ struct Arena final : Allocator {
     void clear() override { throw std::logic_error("Cannot trim pool during capture"); }
 };
 
+// Live from graph entry to graph exit. The same buffer contains W at
+// entry, dW after the last dX reader, and the next rounded W on success.
+struct Projection {
+    size_t index;
+    Tensor buffer;
+    std::optional<uint64_t> version;
+};
+
 struct Adam {
     std::vector<Tensor> first;
     std::vector<std::optional<Tensor>> second;  // absent for Muon projection weights
     double muon_lr, momentum;
     double lr, beta1, beta2, decay, clip;
     Tensor control;  // loss, global norm, clip factor, two bias corrections
+    bool group;
+    std::vector<Projection> projections;
+    size_t grouped = 0;
 };
 
 __global__ void corrections(float* control, float first, float second) {
@@ -93,13 +104,20 @@ __global__ void clip_factor(const float* loss, const float* squared, double clip
                  (clip > 0 && norm > clip ? float(clip / norm) : 1.f);
 }
 
-void record_update(const Adam& a, const std::vector<Tensor>& weights, const std::vector<Tensor>& outputs) {
+size_t record_update(const Adam& a, const std::vector<Tensor>& weights, const std::vector<Tensor>& outputs) {
     if (a.first.size() != weights.size() || a.second.size() != weights.size() ||
         outputs[0].numel() != 1 || outputs[0].type() != DType::Float32 ||
         outputs[0].device() != weights[0].device())
         throw std::invalid_argument("Invalid AdamW graph operands");
     std::unordered_set<void*> unique;
     std::vector<Tensor> grads;
+    std::vector<AdamVector> vectors;
+    std::vector<bool> recycle(weights.size());
+    for (const auto& slot : a.projections) {
+        if (!slot.buffer.get_storage().shares(outputs[slot.index + 1].get_storage()))
+            throw std::logic_error("Projection buffer did not become its own gradient");
+        recycle[slot.index] = true;
+    }
     for (size_t i = 0; i < weights.size(); ++i) {
         const auto& w = weights[i];
         if (!a.second[i] && (w.dim() != 2 || !w.numel()))
@@ -112,22 +130,33 @@ void record_update(const Adam& a, const std::vector<Tensor>& weights, const std:
                 throw std::invalid_argument("AdamW graph requires distinct dense FP32 tensors");
         }
         grads.push_back(outputs[i + 1]);
+        if (a.group && w.dim() == 1 && w.numel() > 0 && w.numel() <= 4096) {
+            const auto& g = grads.back();
+            bool compact = g.type() == DType::BFloat16;
+            const void* data = compact ? static_cast<void*>(ptr<__nv_bfloat16>(g)) : ptr<float>(g);
+            vectors.push_back({ptr<float>(w), ptr<float>(a.first[i]), ptr<float>(*a.second[i]),
+                               data, unsigned(i), unsigned(w.numel()), 0, compact});
+        }
     }
-    auto sum = squared_norm(grads, 1.f);
+    auto sum = squared_norm(grads, 1.f, &vectors);
     clip_factor<<<1, 1, 0, stream(sum.device())>>>(ptr<float>(outputs[0]), ptr<float>(sum),
                                                  a.clip, ptr<float>(a.control));
     check_launch("AdamW gradient clipping");
+    AdamWOptions opt{float(a.beta1), float(a.beta2), float(1 - a.beta1), float(1 - a.beta2),
+                     0, 0, 1.e-8f, float(a.lr), 1.f, 1.f};
+    adamw_vectors(vectors, opt, a.control);
+    size_t next = 0;
     for (size_t i = 0; i < weights.size(); ++i) {
+        if (next < vectors.size() && vectors[next].index == i) { ++next; continue; }
         const auto& w = weights[i];
         if (!a.second[i]) {
             muon(w, grads[i], a.first[i], a.control, a.muon_lr, a.momentum, a.decay);
             continue;
         }
-        adamw(w, grads[i], a.first[i], *a.second[i],
-              {float(a.beta1), float(a.beta2), float(1 - a.beta1), float(1 - a.beta2),
-               0, 0, 1.e-8f, float(a.lr), w.dim() >= 2 ? float(1 - a.lr * a.decay) : 1.f, 1.f},
-              &a.control);
+        opt.decay = w.dim() >= 2 ? float(1 - a.lr * a.decay) : 1.f;
+        adamw(w, grads[i], a.first[i], *a.second[i], opt, &a.control, recycle[i]);
     }
+    return vectors.size();
 }
 
 struct Recording {
@@ -137,6 +166,7 @@ struct Recording {
     std::optional<float> lr;
     std::optional<Adam>& adam;
     const Tensor& control;
+    const std::vector<Tensor>& weights;
     std::unordered_set<void*> fused;
     cudaStream_t stream = nullptr;
 };
@@ -150,9 +180,32 @@ void check_device(Device d) {
 
 void capture_adamw(const std::vector<Tensor>& first, const std::vector<std::optional<Tensor>>& second,
                    double lr, double beta1, double beta2, double decay, double clip,
-                   double muon_lr, double momentum) {
+                   double muon_lr, double momentum, const std::vector<size_t>& projections, bool group) {
     if (!current || current->adam || current->lr) throw std::logic_error("Unexpected AdamW capture");
-    current->adam.emplace(Adam{first, second, muon_lr, momentum, lr, beta1, beta2, decay, clip, current->control});
+    auto& a = current->adam.emplace(Adam{first, second, muon_lr, momentum, lr, beta1, beta2, decay,
+                                        clip, current->control, group, {}});
+    // Reserve all live-ins before the first temporary can lease their space.
+    for (auto i : projections) {
+        const auto& w = current->weights.at(i);
+        if (!second.at(i) || w.dim() != 2 || w.type() != DType::Float32 || w.get_offset() || !w.is_contiguous())
+            throw std::invalid_argument("Expected an exclusive dense projection weight");
+        a.projections.push_back({i, Tensor(w.get_shape(), DType::BFloat16, w.device()), {}});
+    }
+}
+
+std::optional<Tensor> projection_buffer(const Tensor& w) {
+    if (current && current->adam && w.type() == DType::Float32) {
+        for (const auto& slot : current->adam->projections)
+            if (current->weights[slot.index].get_storage().shares(w.get_storage())) return slot.buffer;
+    }
+    return {};
+}
+
+bool recycled_buffer(const Tensor& t) {
+    if (current && current->adam && t.type() == DType::BFloat16)
+        for (const auto& slot : current->adam->projections)
+            if (t.get_storage().shares(slot.buffer.get_storage())) return true;
+    return false;
 }
 
 Allocator* recording_allocator(Device d) {
@@ -257,7 +310,7 @@ StepGraph::StepGraph(const std::vector<Tensor>& inputs, const std::vector<Tensor
     // Corrections are written BEFORE replay, so this is a live-in buffer.
     // A late allocation in the capture arena may alias a forward temporary.
     Tensor control({5}, DType::Float32, device);
-    Recording rec{device, s.arena, s.inputs, fuse ? lr : std::nullopt, s.adam, control};
+    Recording rec{device, s.arena, s.inputs, fuse ? lr : std::nullopt, s.adam, control, s.weights};
     cudaGraph_t graph = nullptr;
     check(cudaStreamCreateWithFlags(&rec.stream, cudaStreamNonBlocking), "create capture stream");
     bool recording = false;
@@ -279,7 +332,7 @@ StepGraph::StepGraph(const std::vector<Tensor>& inputs, const std::vector<Tensor
         }
         if (s.adam) {
             if (lr) throw std::invalid_argument("Cannot capture two optimizers");
-            record_update(*s.adam, weights, s.outputs);
+            s.adam->grouped = record_update(*s.adam, weights, s.outputs);
         }
         for (const auto& input : s.inputs)
             if (!input.extent) throw std::logic_error("Unused graph input");
@@ -309,7 +362,12 @@ std::pair<float, float> StepGraph::replay(const Tensor& x, const Tensor& y, int6
     auto queue = stream(s.device);
     if (s.adam) {
         if (step <= 0) throw std::invalid_argument("Invalid AdamW step");
-        const auto& a = *s.adam;
+        auto& a = *s.adam;
+        for (auto& slot : a.projections) {
+            const auto& w = s.weights[slot.index];
+            if (slot.version != w.get_storage().version()) copy(slot.buffer, w);
+            slot.version.reset();  // dW may overwrite the buffer even on a failed update
+        }
         corrections<<<1, 1, 0, queue>>>(ptr<float>(a.control), float(1 - std::pow(a.beta1, step)),
                                         float(1 - std::pow(a.beta2, step)));
         check_launch("AdamW bias correction");
@@ -318,22 +376,25 @@ std::pair<float, float> StepGraph::replay(const Tensor& x, const Tensor& y, int6
     for (const auto& t : s.outputs) t.get_storage().mark_written();
     if (s.update) for (const auto& w : s.weights) w.get_storage().mark_written();
     if (!s.adam) return {};
-    const auto& a = *s.adam;
+    auto& a = *s.adam;
     float metrics[2];
     check(cudaMemcpyAsync(metrics, ptr<float>(a.control), sizeof(metrics), cudaMemcpyDeviceToHost, queue),
           "read AdamW metrics");
     check(cudaStreamSynchronize(queue), "finish AdamW step");
     if (std::isfinite(metrics[0]) && std::isfinite(metrics[1])) {
-        for (const auto* tensors : {&std::as_const(s.weights), &a.first})
+        for (const auto* tensors : {&s.weights, &a.first})
             for (const auto& t : *tensors) t.get_storage().mark_written();
         for (const auto& v : a.second) if (v) v->get_storage().mark_written();
+        for (auto& slot : a.projections)
+            slot.version = s.weights[slot.index].get_storage().version();
     }
     return {metrics[0], metrics[1]};
 }
 
 std::vector<size_t> StepGraph::stats() const {
     auto& a = state->arena;
-    return {state->nodes, a.bytes, a.blocks.size(), a.requests, state->fused};
+    return {state->nodes, a.bytes, a.blocks.size(), a.requests, state->fused,
+            state->adam ? state->adam->projections.size() : 0, state->adam ? state->adam->grouped : 0};
 }
 
 }  // namespace at::cuda

@@ -99,9 +99,8 @@ void launch_tile(const T* a, const T* b, const T* bias, T* out, const Problem& p
         return (reinterpret_cast<uintptr_t>(base) & 15u) == 0 &&
                (columns ? s.row : s.col) == 1 && (columns ? s.col : s.row) % 8 == 0;
       };
-      // A truncated M/N panel is safe when the tail falls on the
-      // major dimension. No 16-byte read then crosses a row boundary.
-      bool full = (!AColumns || p.m % M == 0) && (BColumns || p.n % N == 0) && p.k % 32 == 0 &&
+      // Complete panels allow branch-free loads and packed pair stores.
+      bool full = p.m % M == 0 && p.n % N == 0 && p.k % 32 == 0 &&
                   aligned(a, p.a, AColumns) && aligned(b, p.b, BColumns);
       for (int i = 0; full && i < p.axes; ++i)
         full = p.batch[i].left % 8 == 0 && p.batch[i].right % 8 == 0;
@@ -483,6 +482,22 @@ std::string set_matmul_backend(const std::string& name) {
 
 bool graph_backend_ready() {
   return backend == Backend::Native && !tracing && tuner.phase == Tuner::Idle;
+}
+
+Tensor vocab_weight_grad(const Tensor& dz, const Tensor& x) {
+  auto left = dz.transpose(0, 1);
+  if (dz.type() != DType::BFloat16 || !graph_backend_ready() || !tuner.cache.empty() ||
+      dz.size(1) % 64 || x.size(1) % 128 || x.size(0) % 32 || !x.is_contiguous() ||
+      x.get_offset() % 8 || dz.get_offset() % 8 || !dz.is_contiguous())
+    return at::matmul(left, x);
+  Tensor out({dz.size(1), x.size(1)}, DType::Float32, x.device());
+  auto p = gemm_problem(left, x, out.numel());
+  auto grid = launch_grid<64, 128>(p);
+  using T = __nv_bfloat16;
+  tensor_gemm<T, 64, 128, true, false, true><<<grid.shape, block_threads, 0, stream(x.device())>>>(
+      ptr<T>(left), ptr<T>(x), nullptr, ptr<float>(out), p, grid.flat);
+  check_launch("tied weight gradient");
+  return out;
 }
 
 void begin_gemm_tuning() {

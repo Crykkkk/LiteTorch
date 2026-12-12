@@ -316,14 +316,15 @@ class GraphTask {
             const auto& x = impl(t.owner);
             if (g.get_shape() != x.get_shape() || g.device() != x.device())
                 throw py::value_error("Leaf gradient shape or device mismatch");
-            bool deferred = false;
+            bool deferred = false, recycled = false;
 #ifdef LT_WITH_CUDA
             deferred = at::cuda::deferred_cast(x);
+            recycled = deferred && at::cuda::recycled_buffer(g);
 #endif
             Tensor value = deferred ? g : g.cast(x.type());
             auto old = t.owner.attr("grad");
             if (!old.is_none()) value = impl(old) + value;
-            else if (!value.is_contiguous() || !value.get_storage().unique()) {
+            else if (!recycled && (!value.is_contiguous() || !value.get_storage().unique())) {
                 // Drop the task's reference before testing exclusive ownership.
                 t.inputs.clear();
                 if (!value.is_contiguous() || !value.get_storage().unique()) value = value.clone();

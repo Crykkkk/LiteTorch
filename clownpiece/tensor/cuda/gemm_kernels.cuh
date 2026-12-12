@@ -311,10 +311,7 @@ __device__ __forceinline__ void load_panel(T* panel, const T* input, MatrixStrid
     const int minor = (i % chunks) * width;
     const int mi = minor0 + minor;
     const bool valid_major = major0 + major < major_limit;
-    // In the fast path K is complete. If the outer dimension ends
-    // mid-tile, duplicate a valid input row and discard its output.
-    const int source = Full ? min(major0 + major, major_limit - 1) : major0 + major;
-    const int64_t base = int64_t{source} * major_stride;
+    const int64_t base = int64_t{major0 + major} * major_stride;
     T* destination = panel + panel_slot<minor_size>(major, minor);
     if (Full || (vectorized && valid_major && minor_limit - mi >= width)) {
       async_copy_16(destination, input + base + mi);
@@ -350,8 +347,8 @@ __device__ __forceinline__ uint4 load_fragment(const T* panel, int row, int col)
   return f;
 }
 
-template <typename T, int M, int N, bool AColumns, bool BColumns, bool Full = false>
-__global__ __launch_bounds__(block_threads) void tensor_gemm(const T* a, const T* b, const T* bias, T* out,
+template <typename T, int M, int N, bool AColumns, bool BColumns, bool Full = false, typename Out = T>
+__global__ __launch_bounds__(block_threads) void tensor_gemm(const T* a, const T* b, const T* bias, Out* out,
                                                             const __grid_constant__ Problem p, FlatGrid grid) {
   constexpr int depth = 32;
   constexpr int rows = M / 2, cols = N / 2;  // 2x2 warps
@@ -417,17 +414,21 @@ __global__ __launch_bounds__(block_threads) void tensor_gemm(const T* a, const T
   #pragma unroll
   for (int j = 0; j < cols / 8; ++j) {
     const int c = tile.col + col + j * 8 + lane % 4 * 2;
-    if (c >= p.n) continue;
+    if (!Full && c >= p.n) continue;
     const float b0 = bias ? to_float(bias[c]) : 0.f;
-    const float b1 = bias && c + 1 < p.n ? to_float(bias[c + 1]) : 0.f;
+    const float b1 = bias && (Full || c + 1 < p.n) ? to_float(bias[c + 1]) : 0.f;
     #pragma unroll
     for (int i = 0; i < rows / 8; ++i) {
       const int r = tile.row + row + i * 8 + lane / 4;
-      if (r >= p.m) continue;
+      if (!Full && r >= p.m) continue;
       const float* pair = &acc[i / 2][j][(i % 2) * 2];
       const float x = pair[0] + b0, y = pair[1] + b1;
-      T* dst = out + int64_t{r} * p.n + c;
-      if (p.n % 2 == 0) {
+      Out* dst = out + int64_t{r} * p.n + c;
+      if constexpr (std::is_same_v<Out, float>) {
+        // Preserve BF16 rounding before the tied embedding's FP32 scatter.
+        static_assert(Full && std::is_same_v<T, __nv_bfloat16>);
+        *reinterpret_cast<float2*>(dst) = __bfloat1622float2(__floats2bfloat162_rn(x, y));
+      } else if (Full || p.n % 2 == 0) {
         if constexpr (std::is_same_v<T, __half>)
           *reinterpret_cast<__half2*>(dst) = __floats2half2_rn(x, y);
         else

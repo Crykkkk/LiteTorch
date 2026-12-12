@@ -19,6 +19,7 @@ _PRESETS = {
     "tiny": dict(vocab_size=256, block_size=128, n_layer=2, n_head=4, n_embd=128),
     "mini": dict(vocab_size=4096, block_size=512, n_layer=6, n_head=6, n_embd=384),
     "gpt2": dict(vocab_size=50257, block_size=1024, n_layer=12, n_head=12, n_embd=768),
+    "gpt2-medium": dict(vocab_size=50257, block_size=1024, n_layer=24, n_head=16, n_embd=1024),
 }
 
 

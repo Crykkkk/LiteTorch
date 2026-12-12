@@ -68,7 +68,7 @@ struct VocabLoss {
                 && grad.numel() == x.size(0), "Invalid vocabulary loss gradient");
         if (!scores) project();
         int cols = table.size(0);
-        // Release both large buffers before allocating the FP32 gradient.
+        // Release the table before dW. The fallback casts only after dz dies.
         auto gradients = [&] {
             auto dz = *scores;
             scores.reset();
@@ -77,7 +77,7 @@ struct VocabLoss {
             if (cols < dz.size(1)) dz.narrow(1, cols, dz.size(1) - cols).fill_(0);
             auto dx = at::matmul(dz, *weight);
             weight.reset();
-            auto dw = at::matmul(dz.transpose(0, 1), x).narrow(0, 0, cols);
+            auto dw = at::cuda::vocab_weight_grad(dz, x).narrow(0, 0, cols);
             return std::make_pair(dx, dw);
         };
         auto [dx, dw] = gradients();

@@ -353,17 +353,19 @@ __global__ void ce_backward(const T* x, const int* ids, const float2* stats, con
     float2 s = stats[row];
     unsigned id = ids[row];
     float g = grad[row];
-    for (unsigned i = threadIdx.x; i < cols; i += threads) {
+    // Backward has no row reduction. Give distant column ranges to
+    // independent blocks instead of serializing a large vocabulary.
+    for (unsigned i = blockIdx.y * threads + threadIdx.x; i < cols; i += gridDim.y * threads) {
         float p = expf(float(x[row * input_pitch + i]) - s.x) * s.y;
         dx[row * pitch + i] = T(g * (p - float(i == id)));
     }
 }
 
 template<class T>
-__global__ void norm_partials(const T* x, float* out, unsigned n, float scale) {
+__device__ __forceinline__ void norm_block(const T* x, float* out, unsigned n, float scale, unsigned blocks) {
     unsigned i = blockIdx.x * threads + threadIdx.x;
     float sum = 0;
-    for (; i < n; i += gridDim.x * threads) {
+    for (; i < n; i += blocks * threads) {
         float v = float(x[i]) * scale;
         sum = fmaf(v, v, sum);
     }
@@ -372,23 +374,78 @@ __global__ void norm_partials(const T* x, float* out, unsigned n, float scale) {
 }
 
 template<class T>
-__global__ void adamw_kernel(float* p, const T* g, float* m, float* v,
-                             unsigned n, AdamWOptions opt, const float* control) {
+__global__ void norm_partials(const T* x, float* out, unsigned n, float scale) {
+    norm_block(x, out, n, scale, gridDim.x);
+}
+
+__device__ __forceinline__ float update(float& p, float grad, float& m, float& v, AdamWOptions opt) {
+    grad *= opt.grad_scale;
+    m = fmaf(opt.beta1, m, opt.alpha1 * grad);
+    v = fmaf(opt.beta2, v, opt.alpha2 * (grad * grad));
+    float delta = (m / opt.correction1) / (sqrtf(v / opt.correction2) + opt.eps);
+    return p = fmaf(-opt.lr, delta, opt.decay * p);
+}
+
+__device__ __forceinline__ bool load_step(AdamWOptions& opt, const float* control) {
     if (control) {
         opt.grad_scale = control[2];
-        if (opt.grad_scale < 0) return;  // invalid loss/norm, leave all three tensors intact
+        if (opt.grad_scale < 0) return false;
         opt.correction1 = control[3];
         opt.correction2 = control[4];
     }
+    return true;
+}
+
+template<class T>
+__global__ void adamw_kernel(float* p, T* g, float* m, float* v,
+                             unsigned n, AdamWOptions opt, const float* control, bool recycle) {
     unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i >= n) return;
-    float grad = float(g[i]) * opt.grad_scale;
-    float mean = fmaf(opt.beta1, m[i], opt.alpha1 * grad);
-    float variance = fmaf(opt.beta2, v[i], opt.alpha2 * (grad * grad));
-    m[i] = mean;
-    v[i] = variance;
-    float update = (mean / opt.correction1) / (sqrtf(variance / opt.correction2) + opt.eps);
-    p[i] = fmaf(-opt.lr, update, opt.decay * p[i]);
+    if (i >= n || !load_step(opt, control)) return;
+    float next = update(p[i], float(g[i]), m[i], v[i], opt);
+    if constexpr (std::is_same_v<T, __nv_bfloat16>) {
+        if (recycle) g[i] = __float2bfloat16_rn(next);
+    }
+}
+
+// Kernel arguments are copied into the graph at capture. No device table
+// allocation, host upload on replay, or model-wide parameter flattening.
+struct Batch { AdamVector entries[64]; };
+static_assert(sizeof(Batch) < 3900);
+
+template<bool norm>
+__global__ void vectors_kernel(const __grid_constant__ Batch batch, float* partials, float scale,
+                               AdamWOptions opt, const float* control) {
+    const auto& t = batch.entries[blockIdx.y];
+    auto* bf = static_cast<const __nv_bfloat16*>(t.g);
+    auto* fp = static_cast<const float*>(t.g);
+    if constexpr (norm) {
+        // Retain the original reduction tree, including tensor order.
+        unsigned blocks = (t.count + 1023) / 1024;
+        if (blockIdx.x >= blocks) return;
+        if (t.compact) norm_block(bf, partials + t.offset, t.count, scale, blocks);
+        else norm_block(fp, partials + t.offset, t.count, scale, blocks);
+    } else {
+        unsigned i = blockIdx.x * threads + threadIdx.x;
+        if (i < t.count && load_step(opt, control))
+            update(t.p[i], t.compact ? float(bf[i]) : fp[i], t.m[i], t.v[i], opt);
+    }
+}
+
+template<bool norm>
+void launch_vectors(const std::vector<AdamVector>& vectors, cudaStream_t queue, float* partials,
+                    float scale, AdamWOptions opt, const float* control) {
+    for (size_t start = 0; start < vectors.size(); start += 64) {
+        Batch batch{};
+        unsigned n = std::min<size_t>(64, vectors.size() - start), width = 0;
+        for (unsigned j = 0; j < n; ++j) {
+            batch.entries[j] = vectors[start + j];
+            width = std::max(width, batch.entries[j].count);
+        }
+        constexpr unsigned span = norm ? 1024 : threads;
+        dim3 grid((width + span - 1) / span, n);
+        vectors_kernel<norm><<<grid, threads, 0, queue>>>(batch, partials, scale, opt, control);
+        check_launch("batched vector optimizer");
+    }
 }
 
 }  // namespace
@@ -431,14 +488,15 @@ void cross_entropy_backward(const Tensor& x, const Tensor& ids, const Tensor& st
     auto queue = stream(x.device());
     floating_type(x.type(), [&](auto* tag) {
         using T = std::remove_pointer_t<decltype(tag)>;
-        ce_backward<<<x.size(0), threads, 0, queue>>>(ptr<T>(x), ptr<int>(ids),
+        dim3 grid(x.size(0), std::min(64, 1 + (x.size(1) - 1) / 4096));
+        ce_backward<<<grid, threads, 0, queue>>>(ptr<T>(x), ptr<int>(ids),
             reinterpret_cast<const float2*>(ptr<float>(stats)), ptr<float>(grad), ptr<T>(dx),
             x.size(1), x.get_stride()[0], dx.get_stride()[0]);
     });
     check_launch("cross entropy backward");
 }
 
-Tensor squared_norm(const std::vector<Tensor>& gradients, float scale) {
+Tensor squared_norm(const std::vector<Tensor>& gradients, float scale, std::vector<AdamVector>* vectors) {
     auto device = gradients.front().device();
     auto queue = stream(device);
     auto blocks = [](const Tensor& x) { return std::min(1024, int((unsigned(x.numel()) + 1023) / 1024)); };
@@ -448,8 +506,15 @@ Tensor squared_norm(const std::vector<Tensor>& gradients, float scale) {
     Tensor partials({int(count)}, DType::Float32, device);
     Tensor total({}, DType::Float32, device);
     int offset = 0;
-    for (const Tensor& x : gradients) {
+    size_t next = 0;
+    for (size_t i = 0; i < gradients.size(); ++i) {
+        const auto& x = gradients[i];
         if (!x.numel()) continue;
+        if (vectors && next < vectors->size() && (*vectors)[next].index == i) {
+            (*vectors)[next++].offset = offset;
+            offset += blocks(x);
+            continue;
+        }
         floating_type(x.type(), [&](auto* tag) {
             using T = std::remove_pointer_t<decltype(tag)>;
             norm_partials<<<blocks(x), threads, 0, queue>>>(ptr<T>(x),
@@ -457,21 +522,26 @@ Tensor squared_norm(const std::vector<Tensor>& gradients, float scale) {
         });
         offset += blocks(x);
     }
+    if (vectors) launch_vectors<true>(*vectors, queue, ptr<float>(partials), scale, {}, nullptr);
     loss_reduce<float, false><<<1, threads, 0, queue>>>(ptr<float>(partials), nullptr,
                                                        offset, 1.f, ptr<float>(total));
     check_launch("global squared gradient norm");
     return total;
 }
 
+void adamw_vectors(const std::vector<AdamVector>& vectors, AdamWOptions options, const Tensor& control) {
+    launch_vectors<false>(vectors, stream(control.device()), nullptr, 1.f, options, ptr<float>(control));
+}
+
 void adamw(const Tensor& p, const Tensor& g, const Tensor& m, const Tensor& v, AdamWOptions options,
-           const Tensor* control) {
+           const Tensor* control, bool recycle) {
     if (!p.numel()) return;
     auto queue = stream(p.device());
     unsigned blocks = (unsigned(p.numel()) + threads - 1) / threads;
     floating_type(g.type(), [&](auto* tag) {
         using T = std::remove_pointer_t<decltype(tag)>;
         adamw_kernel<<<blocks, threads, 0, queue>>>(ptr<float>(p), ptr<T>(g), ptr<float>(m),
-            ptr<float>(v), p.numel(), options, control ? ptr<float>(*control) : nullptr);
+            ptr<float>(v), p.numel(), options, control ? ptr<float>(*control) : nullptr, recycle);
     });
     check_launch("AdamW");
 }
