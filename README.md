@@ -2,13 +2,22 @@
 
 LiteTorch extends the ClownpieceTorch course framework with a C++17 tensor runtime, native autograd, CPU and CUDA kernels, and a causal Transformer trainer. The [CPU training report](docs/TRAINING.md) covers the Apple M5 and the autograd engine. The original course snapshot is tagged `course-final`. See the [roadmap](docs/ROADMAP.md) and [CPU results](docs/CPU_BENCHMARK.md).
 
-## GPT-2 Small on one RTX 4090
+## Single-GPU training on RTX 4090
 
-LiteTorch trained with AdamW at **62,663 tokens/s** after warmup, compared with **59,782** for PyTorch Inductor and **40,343** for eager. Each run trained 3.072M raw-byte tokens on GPT-2 Small at batch 1 and sequence length 1,024. These are medians across three seeds with matched initial weights, samples, clipping and optimizer settings. The report separates steady training, validation, and cold and cached startup.
+With both frameworks replaying the entire BF16 AdamW update as a CUDA Graph, LiteTorch sustained **68,182 tokens/s** and PyTorch Inductor **63,619 tokens/s** (+7.2%). Medians across three seeds on GPT-2 Small, 3,000 updates per run, batch 1 × 1,024. This comparison uses raw Tiny Shakespeare bytes for continuity with [Phase 7](docs/PHASE7.md).
 
-![BF16 training throughput, validation loss and earlier SGD step timings](docs/media/phase7.svg)
+The following shorter runs use **GPT-2 BPE tokens** from the same text. Each row compares matched weights and input windows over 200 updates with one seed. Throughput includes sampling, upload, forward, backward, clipping, AdamW and synchronized metrics after 20 warmup steps.
 
-[Muon vs AdamW time to validation loss](docs/MUON.md) · [Training protocol and results](docs/PHASE7.md) · [Per-seed measurements](benchmarks/results/rtx-4090-training/phase7.json) · [CUDA graph runtime](clownpiece/tensor/cuda/graph.cu)
+| Parameters | Batch × context | LiteTorch tokens/s | Inductor + graph tokens/s | Difference |
+|---|---:|---:|---:|---:|
+| 124M | 1 × 1,024 | 68,362 | 63,590 | +7.5% |
+| 124M | 2 × 1,024 | 93,173 | 88,119 | +5.7% |
+| 124M | 4 × 1,024 | 112,025 | 109,104 | +2.7% |
+| 355M | 1 × 1,024 | 28,338 | 25,936 | +9.3% |
+
+The runtime stores each private BF16 projection and its gradient in the same buffer. After the last input-gradient read, the weight-gradient GEMM reuses that buffer. AdamW then writes the next rounded weight alongside its FP32 master update. The tied token embedding keeps its two gradient contributions in FP32.
+
+[Training protocol and ablations](docs/PHASE8.md) · [Measurements](benchmarks/results/rtx-4090-training/phase8.json) · [Graph runtime](clownpiece/tensor/cuda/graph.cu) · [Attention](clownpiece/tensor/cuda/flash.cu)
 
 ## Build and test
 
@@ -54,11 +63,10 @@ python -m benchmarks.gpt --profile gpt2 --batch-size 1 --sequence-length 128 --o
 
 For BF16 or FP32 GPT training, `--graph-optimizer` captures forward, backward, global norm clipping and AdamW in one graph. Each launch refreshes the bias corrections. Non-finite loss or gradients suppress the update. The trainer falls back to ordinary execution for dropout, multiple microbatches or dynamic FP16 loss scaling. Use `--cuda-graph` to replay only forward and backward.
 
-After the CUDA build below, run the [matched AdamW suite](benchmarks/phase7.sh) with a local copy of [Tiny Shakespeare](https://raw.githubusercontent.com/karpathy/char-rnn/master/data/tinyshakespeare/input.txt).
+After building, use the [Phase 8 instructions](docs/PHASE8.md#复现) to prepare the byte and BPE data, then run both whole-step graphs on a single idle GPU.
 
 ```sh
-bash benchmarks/phase7.sh build/shakespeare.txt build/phase7
-python -m benchmarks.pretrain_plot --summary build/phase7/summary.json --output build/phase7/phase7.svg
+bash benchmarks/phase8.sh build/shakespeare.txt build/shakespeare.gpt2 build/phase8
 ```
 
 On one RTX 4090, the [Phase 6 measurements](docs/PHASE6.md) show **78.6k tokens/s** for a full BF16 GPT-2 Small SGD step at batch size 1 and sequence length 1,024, or 99.1% of PyTorch Inductor throughput. A separate 1,000-step BF16 AdamW run on raw Shakespeare bytes sustained **58.4k tokens/s** including validation.
