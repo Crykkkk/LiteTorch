@@ -1,0 +1,97 @@
+{
+  "metadata": {
+    "timestamp": "2026-12-11T09:13:28.673311+00:00",
+    "revision": "44ce62ae4645a32cf8135b918451157f5f1ba63b",
+    "dirty": false,
+    "profile": "gpt2",
+    "model": {
+      "vocab_size": 50257,
+      "block_size": 1024,
+      "n_layer": 12,
+      "n_head": 12,
+      "n_embd": 768,
+      "dropout": 0.0
+    },
+    "device": "cpu",
+    "precision": "float32",
+    "device_name": "Apple M5",
+    "platform": "macOS-26.5.2-arm64-arm-64bit",
+    "python": "3.12.16",
+    "torch": "2.15.0",
+    "build": {
+      "threads": 1,
+      "backend": "seq",
+      "compiler": "Apple LLVM 21.0.0 (clang-2100.1.1.101)",
+      "cuda": false,
+      "assertions": false,
+      "sme": true,
+      "neon": true
+    },
+    "seed": 2026,
+    "lr": 0.01,
+    "batch_size": 1,
+    "sequence_length": 1024,
+    "warmup": 1,
+    "repeats": 5,
+    "optimizer": "sgd",
+    "torch_threads": 1,
+    "native_autograd": true,
+    "replay": false
+  },
+  "verification": {
+    "first_step": {
+      "loss": 10.959115982055664,
+      "reference_loss": 10.959117889404297,
+      "loss_max_abs": 1.9073486328125e-06,
+      "logits_max_abs": 6.198883056640625e-06,
+      "hidden_max_abs": 7.808208465576172e-06,
+      "gradient_max_abs": 1.8905848264694214e-07,
+      "gradient_relative_l2": 1.8708460616269251e-06,
+      "parameter_max_abs": 5.960464477539063e-08
+    },
+    "after_timing": {
+      "loss": 9.86150074005127,
+      "reference_loss": 9.86150074005127,
+      "loss_max_abs": 0.0,
+      "logits_max_abs": 8.58306884765625e-06,
+      "hidden_max_abs": 1.2874603271484375e-05,
+      "gradient_max_abs": 1.1473894119262695e-06,
+      "gradient_relative_l2": 3.361800549766085e-06,
+      "parameter_max_abs": 1.1920928955078125e-07
+    }
+  },
+  "benchmarks": {
+    "litetorch": {
+      "median_ms": 7137.612167,
+      "p90_ms": 7578.003050200001,
+      "samples_ms": [
+        7137.612167,
+        7495.899625000001,
+        6385.4409590000005,
+        6313.282166000001,
+        7632.7386670000005
+      ],
+      "tokens_per_second": 143.4653461187421,
+      "parameter_bytes": 497759232,
+      "allocator": {
+        "before_bytes": 1430075392,
+        "peak_bytes": 3210108800,
+        "peak_delta_bytes": 1780033408
+      }
+    },
+    "pytorch": {
+      "median_ms": 3347.5114590000003,
+      "p90_ms": 4026.8357752,
+      "samples_ms": [
+        3347.5114590000003,
+        2904.458833,
+        3277.708209,
+        4388.652042000001,
+        3484.1113750000004
+      ],
+      "tokens_per_second": 305.898878179165,
+      "parameter_bytes": 497759232,
+      "allocator": null
+    }
+  }
+}

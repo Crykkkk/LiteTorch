@@ -28,8 +28,15 @@ ext_modules = [
     Extension(
         'tensor_impl',
         sources=[
+            "tensor/autograd.cc",
+            "tensor/normalization.cc",
+            "tensor/autograd_bindings.cc",
             "tensor/meta.cc",
+            "tensor/runtime.cc",
+            "tensor/cpu.cc",
+            "tensor/sme.cc",
             "tensor/tensor.cc",
+            "tensor/indexing.cc",
             "tensor/tensor_pybind.cc"
         ],
         include_dirs=[

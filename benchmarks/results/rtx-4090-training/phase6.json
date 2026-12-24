@@ -1,0 +1,84 @@
+{
+  "revision": "3ce59fa7aa74fa066a1802b87f3d20e536b01f03",
+  "gpu": "NVIDIA GeForce RTX 4090",
+  "torch": "2.15.0+cu132",
+  "batch_sequence": [1, 1024],
+  "warmup": 8,
+  "repeats": 31,
+  "columns": ["p50_ms", "p90_ms", "submit_p50_ms", "active_MiB", "first_ms", "last_sample_grad_rel_vs_eager"],
+  "steps": {
+    "compile-bfloat16": [12.88, 13.304, 3.696, 476.5, 2539.83, 0.0194239],
+    "compile-float16": [12.933, 13.338, 3.614, 476.5, 2555.25, 0.0143487],
+    "compile-float32": [32.34, 32.566, 3.629, 476.5, 2451.32, 3.48674e-06],
+    "eager-bfloat16": [20.374, 20.477, 17.812, 1647.8, 205.44, 0.0],
+    "eager-float16": [23.59, 23.669, 17.631, 1647.8, 223.03, 0.0],
+    "eager-float32": [34.17, 34.314, 18.488, 1648.2, 154.71, 0.0],
+    "graph-bfloat16": [12.934, 12.97, 0.168, 1321.9, 92.59, 0.019623],
+    "graph-float16": [12.944, 12.974, 0.165, 1321.9, 88.3, 0.0135734],
+    "graph-float32": [36.762, 36.847, 0.179, 1474.6, 112.7, 1.17649e-05],
+    "graphtuned-float32": [34.824, 34.888, 0.178, 1474.6, 113.04, 7.05754e-06],
+    "native-bfloat16": [15.975, 16.136, 9.184, 1189.6, 81.54, 0.019623],
+    "native-float16": [16.018, 16.074, 9.255, 1189.6, 79.71, 0.0135734],
+    "native-float32": [37.395, 37.512, 14.027, 1404.4, 97.31, 1.17649e-05],
+    "tuned-float32": [35.402, 35.504, 13.472, 1416.4, 96.95, 7.05754e-06],
+    "unfused-bfloat16": [13.602, 13.632, 0.174, 1321.9, 117.56, 0.019623],
+    "unfused-float16": [13.591, 13.619, 0.17, 1321.9, 91.37, 0.0135734]
+  },
+  "graph_columns": ["captures", "capture_ms_total", "nodes", "arena_MiB", "slabs", "requests", "fused_updates", "replays"],
+  "graphs": {
+    "graph-bfloat16": [1, 78.76, 685, 847.2, 23, 729, 96, 41],
+    "graph-float16": [1, 74.61, 685, 847.2, 23, 729, 96, 41],
+    "graph-float32": [1, 75.54, 582, 999.9, 26, 530, 0, 41],
+    "graphtuned-float32": [2, 83.48, 583, 999.9, 26, 531, 0, 39],
+    "unfused-bfloat16": [1, 103.12, 781, 847.2, 23, 729, 0, 41],
+    "unfused-float16": [1, 76.66, 781, 847.2, 23, 729, 0, 41]
+  },
+  "new_pool_allocations_per_step": {
+    "graph-bfloat16": 0.0,
+    "graph-float16": 0.0,
+    "graph-float32": 0.0,
+    "graphtuned-float32": 0.0,
+    "native-bfloat16": 179.0,
+    "native-float16": 179.0,
+    "native-float32": 151.0,
+    "tuned-float32": 156.0,
+    "unfused-bfloat16": 0.0,
+    "unfused-float16": 0.0
+  },
+  "paired_final_grad_relative_l2": {
+    "bfloat16": 0.0106054,
+    "float16": 0.00788655,
+    "float32": 3.81687e-06
+  },
+  "bf16_arena_trials_MiB": [1157.7, 978.4, 847.2],
+  "adamw_columns": ["steps", "elapsed_s", "tokens_per_s", "p50_ms", "p90_ms", "peak_MiB", "validation_loss"],
+  "adamw": {
+    "history": [
+      1000,
+      19.385,
+      52823,
+      18.839,
+      18.974,
+      2138.9,
+      [11.006917, 2.524871, 2.513096, 2.523694, 2.484716]
+    ],
+    "history-graph": [
+      1000,
+      17.538,
+      58386,
+      17.01,
+      17.053,
+      2451.1,
+      [11.006917, 2.524871, 2.513096, 2.523694, 2.484716]
+    ]
+  },
+  "dataset_sha256": "86c4e6aa9db7c042ec79f339dcb96d42b0075e16b8fc2e86bf0ca57e2dc565ed",
+  "max_loss_delta": 0.0,
+  "device_sample_peak_MiB": 4416,
+  "repeat_p50_ms": {
+    "graph-bfloat16": [12.934, 13.035, 13.021],
+    "compile-bfloat16": [12.88, 12.924, 12.908],
+    "graph-float16": [12.944, 12.971, 12.957],
+    "compile-float16": [12.933, 12.944, 12.945]
+  }
+}

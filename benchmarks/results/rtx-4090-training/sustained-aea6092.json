@@ -1,0 +1,140 @@
+{
+  "revision": "aea6092",
+  "seed": 2026,
+  "model": "gpt2",
+  "parameters": 124439808,
+  "precision": "bfloat16",
+  "optimizer": "AdamW",
+  "lr": 0.0001,
+  "batch": 1,
+  "sequence": 1024,
+  "eval_batches": 16,
+  "eval_seed": 2027,
+  "source": "https://raw.githubusercontent.com/karpathy/char-rnn/master/data/tinyshakespeare/input.txt",
+  "sha256": "86c4e6aa9db7c042ec79f339dcb96d42b0075e16b8fc2e86bf0ca57e2dc565ed",
+  "split": "90/10, raw bytes",
+  "summary": {
+    "tokens": 6144000,
+    "updates": 6000,
+    "elapsed_s": 152.00430856994353,
+    "tokens_per_s": 40419.90689476337,
+    "train_only_tokens_per_s": 41274.909430319494,
+    "p50_ms": 24.7608000645414,
+    "p90_ms": 25.088726775720716,
+    "memory": {
+      "active_bytes": 1497480192,
+      "peak_bytes": 2900744448,
+      "cached_bytes": 248084480,
+      "allocations": 2920215,
+      "reuses": 2740706,
+      "reserved_bytes": 3154116608,
+      "peak_reserved_bytes": 3154116608
+    },
+    "bytes": [
+      1003854,
+      111540
+    ]
+  },
+  "validation": [
+    {
+      "step": 0,
+      "loss": 11.006973
+    },
+    {
+      "step": 250,
+      "loss": 2.525007
+    },
+    {
+      "step": 500,
+      "loss": 2.513076
+    },
+    {
+      "step": 750,
+      "loss": 2.523627
+    },
+    {
+      "step": 1000,
+      "loss": 2.484362
+    },
+    {
+      "step": 1250,
+      "loss": 2.520076
+    },
+    {
+      "step": 1500,
+      "loss": 2.479973
+    },
+    {
+      "step": 1750,
+      "loss": 2.482305
+    },
+    {
+      "step": 2000,
+      "loss": 2.476196
+    },
+    {
+      "step": 2250,
+      "loss": 2.440903
+    },
+    {
+      "step": 2500,
+      "loss": 2.4237
+    },
+    {
+      "step": 2750,
+      "loss": 2.357079
+    },
+    {
+      "step": 3000,
+      "loss": 2.284845
+    },
+    {
+      "step": 3250,
+      "loss": 2.223845
+    },
+    {
+      "step": 3500,
+      "loss": 2.127817
+    },
+    {
+      "step": 3750,
+      "loss": 2.071021
+    },
+    {
+      "step": 4000,
+      "loss": 1.993077
+    },
+    {
+      "step": 4250,
+      "loss": 1.95212
+    },
+    {
+      "step": 4500,
+      "loss": 1.880872
+    },
+    {
+      "step": 4750,
+      "loss": 1.852509
+    },
+    {
+      "step": 5000,
+      "loss": 1.813994
+    },
+    {
+      "step": 5250,
+      "loss": 1.75039
+    },
+    {
+      "step": 5500,
+      "loss": 1.740533
+    },
+    {
+      "step": 5750,
+      "loss": 1.742584
+    },
+    {
+      "step": 6000,
+      "loss": 1.709969
+    }
+  ]
+}

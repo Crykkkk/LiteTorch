@@ -63,15 +63,16 @@ def _calculate_fan_in_and_fan_out(tensor: Tensor) -> tuple[int, int]:
 
 @_no_grad_init
 def constants_(tensor: Tensor, value: float):
-  return _fill_with_generator(tensor, lambda: value)
+  tensor._impl.fill_(value)
+  return tensor
 
 @_no_grad_init
 def zeros_(tensor: Tensor):
-  return _fill_with_generator(tensor, lambda: 0.0)
+  return constants_(tensor, 0.0)
 
 @_no_grad_init
 def ones_(tensor: Tensor):
-  return _fill_with_generator(tensor, lambda: 1.0)
+  return constants_(tensor, 1.0)
 
 @_no_grad_init
 def normal_(tensor: Tensor, mean: float = 0.0, std: float = 1.0):

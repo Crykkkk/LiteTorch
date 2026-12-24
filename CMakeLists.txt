@@ -1,0 +1,58 @@
+cmake_minimum_required(VERSION 3.20)
+project(LiteTorch LANGUAGES CXX)
+find_package(Python 3.10 COMPONENTS Interpreter Development.Module REQUIRED)
+execute_process(COMMAND "${Python_EXECUTABLE}" -m pybind11 --cmakedir
+                OUTPUT_VARIABLE pybind11_DIR OUTPUT_STRIP_TRAILING_WHITESPACE)
+find_package(pybind11 CONFIG REQUIRED)
+find_package(Threads REQUIRED)
+
+option(LT_WITH_CUDA "Build the CUDA backend and cuBLAS benchmark path" OFF)
+option(LT_PORTABLE "Disable architecture-specific CPU intrinsics" OFF)
+set(CT_PARALLEL_BACKEND "seq" CACHE STRING "CPU parallelism: seq, pool, thread, openmp")
+set_property(CACHE CT_PARALLEL_BACKEND PROPERTY STRINGS seq pool thread openmp)
+
+set(core "${CMAKE_CURRENT_SOURCE_DIR}/clownpiece/tensor")
+add_library(litetorch_core STATIC ${core}/autograd.cc ${core}/normalization.cc ${core}/meta.cc ${core}/runtime.cc ${core}/tensor.cc ${core}/indexing.cc ${core}/cpu.cc ${core}/sme.cc)
+target_compile_features(litetorch_core PUBLIC cxx_std_17)
+set_target_properties(litetorch_core PROPERTIES POSITION_INDEPENDENT_CODE ON)
+target_link_libraries(litetorch_core PUBLIC Threads::Threads)
+target_include_directories(litetorch_core PUBLIC "${core}")
+if(LT_WITH_CUDA)
+    if(NOT DEFINED CMAKE_CUDA_ARCHITECTURES AND NOT DEFINED ENV{CUDAARCHS})
+        set(CMAKE_CUDA_ARCHITECTURES 89)
+    endif()
+    enable_language(CUDA)
+    find_package(CUDAToolkit 11.8 REQUIRED)
+    target_sources(litetorch_core PRIVATE
+        ${core}/cuda/runtime.cu ${core}/cuda/graph.cu ${core}/cuda/pointwise.cu ${core}/cuda/reduce.cu
+        ${core}/cuda/gemm.cu ${core}/cuda/muon.cu ${core}/cuda/training.cu ${core}/cuda/indexing.cu
+        ${core}/cuda/flash.cu ${core}/cuda/flash_fp32.cu ${core}/cuda/fused.cu)
+    target_compile_definitions(litetorch_core PUBLIC LT_WITH_CUDA)
+    set_target_properties(litetorch_core PROPERTIES CUDA_STANDARD 17 CUDA_STANDARD_REQUIRED ON
+                          CUDA_ARCHITECTURES "${CMAKE_CUDA_ARCHITECTURES}"
+                          CUDA_RUNTIME_LIBRARY Shared)
+    target_compile_options(litetorch_core PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:-lineinfo>)
+    target_link_libraries(litetorch_core PUBLIC CUDA::cudart CUDA::cublas)
+endif()
+if(LT_PORTABLE)
+    target_compile_definitions(litetorch_core PUBLIC LT_PORTABLE)
+endif()
+if(CT_PARALLEL_BACKEND STREQUAL "pool")
+    target_compile_definitions(litetorch_core PUBLIC CT_PARALLEL_THREAD_POOL)
+elseif(CT_PARALLEL_BACKEND STREQUAL "thread")
+    target_compile_definitions(litetorch_core PUBLIC CT_PARALLEL_THREAD_PER_OP)
+elseif(CT_PARALLEL_BACKEND STREQUAL "openmp")
+    find_package(OpenMP REQUIRED)
+    target_link_libraries(litetorch_core PUBLIC OpenMP::OpenMP_CXX)
+    target_compile_definitions(litetorch_core PUBLIC CT_PARALLEL_OPENMP)
+elseif(NOT CT_PARALLEL_BACKEND STREQUAL "seq")
+    message(FATAL_ERROR "Unknown CT_PARALLEL_BACKEND ${CT_PARALLEL_BACKEND}")
+endif()
+
+pybind11_add_module(tensor_impl NO_EXTRAS ${core}/tensor_pybind.cc ${core}/autograd_bindings.cc)
+if(LT_WITH_CUDA)
+    target_sources(tensor_impl PRIVATE ${core}/cuda/bindings.cc
+        ${core}/cuda/flash_bindings.cc ${core}/cuda/fused_bindings.cc)
+endif()
+target_link_libraries(tensor_impl PRIVATE litetorch_core)
+set_target_properties(tensor_impl PROPERTIES LIBRARY_OUTPUT_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/clownpiece")

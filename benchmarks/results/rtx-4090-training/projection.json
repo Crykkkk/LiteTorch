@@ -1,0 +1,235 @@
+{
+  "shape": [
+    1024,
+    768,
+    3072
+  ],
+  "baseline": "eebf6ff",
+  "final": "d0defad",
+  "warmup": 5,
+  "inner": 10,
+  "processes": [
+    1,
+    3
+  ],
+  "samples_per_process": 21,
+  "units": "ns",
+  "cases": [
+    {
+      "dtype": "float32",
+      "op": "gemm_nt",
+      "before_p50_p90": {
+        "native": [
+          209024,
+          210227
+        ],
+        "cublas": [
+          128000,
+          130048
+        ]
+      },
+      "after_p50_p90": {
+        "native": [
+          209101,
+          210206
+        ],
+        "cublas": [
+          128922,
+          130662
+        ]
+      }
+    },
+    {
+      "dtype": "float32",
+      "op": "gemm_dx",
+      "before_p50_p90": {
+        "native": [
+          265219,
+          265507
+        ],
+        "cublas": [
+          135066,
+          135766
+        ]
+      },
+      "after_p50_p90": {
+        "native": [
+          266138,
+          266547
+        ],
+        "cublas": [
+          136298,
+          137011
+        ]
+      }
+    },
+    {
+      "dtype": "float32",
+      "op": "gemm_dw",
+      "before_p50_p90": {
+        "native": [
+          216867,
+          217190
+        ],
+        "cublas": [
+          130458,
+          130560
+        ]
+      },
+      "after_p50_p90": {
+        "native": [
+          217293,
+          217907
+        ],
+        "cublas": [
+          130662,
+          131071
+        ]
+      }
+    },
+    {
+      "dtype": "float16",
+      "op": "gemm_nt",
+      "before_p50_p90": {
+        "native": [
+          51814,
+          52013
+        ],
+        "cublas": [
+          37072,
+          37270
+        ]
+      },
+      "after_p50_p90": {
+        "native": [
+          51098,
+          51292
+        ],
+        "cublas": [
+          37046,
+          37171
+        ]
+      }
+    },
+    {
+      "dtype": "float16",
+      "op": "gemm_dx",
+      "before_p50_p90": {
+        "native": [
+          70451,
+          71885
+        ],
+        "cublas": [
+          43520,
+          43622
+        ]
+      },
+      "after_p50_p90": {
+        "native": [
+          62157,
+          62259
+        ],
+        "cublas": [
+          43418,
+          43606
+        ]
+      }
+    },
+    {
+      "dtype": "float16",
+      "op": "gemm_dw",
+      "before_p50_p90": {
+        "native": [
+          57770,
+          57958
+        ],
+        "cublas": [
+          40448,
+          40566
+        ]
+      },
+      "after_p50_p90": {
+        "native": [
+          54067,
+          54355
+        ],
+        "cublas": [
+          40243,
+          40451
+        ]
+      }
+    },
+    {
+      "dtype": "bfloat16",
+      "op": "gemm_nt",
+      "before_p50_p90": {
+        "native": [
+          52963,
+          53146
+        ],
+        "cublas": [
+          36864,
+          36966
+        ]
+      },
+      "after_p50_p90": {
+        "native": [
+          53453,
+          53740
+        ],
+        "cublas": [
+          36966,
+          37069
+        ]
+      }
+    },
+    {
+      "dtype": "bfloat16",
+      "op": "gemm_dx",
+      "before_p50_p90": {
+        "native": [
+          68813,
+          69018
+        ],
+        "cublas": [
+          43520,
+          43622
+        ]
+      },
+      "after_p50_p90": {
+        "native": [
+          66150,
+          66355
+        ],
+        "cublas": [
+          43523,
+          43724
+        ]
+      }
+    },
+    {
+      "dtype": "bfloat16",
+      "op": "gemm_dw",
+      "before_p50_p90": {
+        "native": [
+          66355,
+          66662
+        ],
+        "cublas": [
+          40755,
+          41261
+        ]
+      },
+      "after_p50_p90": {
+        "native": [
+          60006,
+          60310
+        ],
+        "cublas": [
+          40640,
+          40858
+        ]
+      }
+    }
+  ]
+}

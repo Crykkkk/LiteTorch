@@ -3,20 +3,31 @@
 """
 
 from typing import List, Union
-import copy
+from . import engine
+import math
 import threading
 
 from clownpiece.tensor import Tensor, zeros, zeros_like
+from clownpiece import tensor_impl as cp
 from clownpiece.autograd.autograd import Node, Edge
-from clownpiece.autograd.no_grad import no_grad
+from clownpiece.autograd.no_grad import is_grad_enabled, no_grad
 from clownpiece.utils_ import wrap_tuple
 
 
 class Context():
     def __init__(self):
         self.saved_tensors = []
+        self.versions = []
+
+    def watch(self, *impls):
+        self.versions.extend((x, x.version) for x in impls if x is not None)
+
+    def validate(self):
+        if any(x.version != version for x, version in self.versions):
+            raise RuntimeError("A saved tensor was modified in-place")
         
     def save_for_backward(self, *args) -> None:
+        self.watch(*(x._impl for x in args if isinstance(x, Tensor)))
         self.saved_tensors.extend(
             [self.repack_tensor(tensor) for tensor in args if isinstance(tensor, Tensor)]
         )
@@ -28,7 +39,7 @@ class Context():
     def repack_tensor(tensor: Tensor):
         # avoid cyclic reference
         if isinstance(tensor, Tensor):
-            return copy.copy(tensor) # shallow copy
+            return Tensor(tensor._impl, requires_grad=tensor.requires_grad)
         else:
             return tensor
     
@@ -53,7 +64,8 @@ class Function(Node):
     
     # run forward pass
     def apply(self, *args, **kwargs):
-      # your implement here
+      if engine.native_enabled and type(self) in _NATIVE and not kwargs:
+          return engine.apply(type(self).__name__, args)
 
       # step 1. initialize self.ctx and populate self.next_edges
       self.ctx = Context()
@@ -73,8 +85,10 @@ class Function(Node):
       # step 3. set grad_fn for outputs to self
       # output 的其他参数似乎应该让 forward 实现，另外 wrap tuple 也让 forward 他们实现
       outputs = wrap_tuple(outputs)
+      self._outputs = [(x.shape, x.dtype, x.device) if isinstance(x, Tensor) else None
+                       for x in outputs]
       for output_nr, output in enumerate(outputs):
-          if isinstance(output, Tensor):
+          if isinstance(output, Tensor) and output.dtype not in ("int32", "int64"):
               output.requires_grad = True
               output.grad_fn = self
               output.output_nr = output_nr
@@ -82,16 +96,34 @@ class Function(Node):
       # step 4. return outputs
       return outputs[0] if len(outputs) == 1 else outputs
     
+    def _run_backward(self, args):
+        if self.ctx is not None:
+            self.ctx.validate()
+        if hasattr(self, "_outputs"):
+            args = list(args) + [None] * (len(self._outputs) - len(args))
+            for i, spec in enumerate(self._outputs):
+                if spec is None:
+                    continue
+                shape, dtype, device = spec
+                if args[i] is None:
+                    if dtype not in ("int32", "int64"):
+                        args[i] = zeros(shape, dtype=dtype, device=device)
+                elif args[i].shape != shape or args[i].device != device:
+                    raise ValueError(f"Gradient mismatch for {type(self).__name__} output {i}")
+        gradients = wrap_tuple(self.run(*args))
+        n = len(self.next_edges)
+        # Some legacy operations also return None for non-tensor arguments.
+        if len(gradients) < n or any(g is not None for g in gradients[n:]):
+            raise ValueError(f"{type(self).__name__} backward expected {n} tensor gradients")
+        return gradients[:n]
+
     # run backward pass
     def run(self, *args):
-      # your implement here
+        if not is_grad_enabled():
+            return self.backward(self.ctx, *args)
+        with no_grad():
+            return self.backward(self.ctx, *args)
 
-      # step 1. grad_inputs = self.backward(...) with no_grad
-      with no_grad():
-         grad_inputs = self.backward(self.ctx, *args)
-
-      # step 2. return grad_inputs
-         return grad_inputs
 
 class AccumulateGrad(Function):
     """
@@ -127,6 +159,18 @@ class AccumulateGrad(Function):
 """
     Clone Contiguous
 """
+
+class Cast(Function):
+    @staticmethod
+    def forward(ctx, x, device, dtype, non_blocking):
+        ctx.source_type = x.dtype
+        ctx.source_device = x.device
+        return x.to(device, dtype=dtype, non_blocking=non_blocking)
+
+    @staticmethod
+    def backward(ctx, grad):
+        return grad.to(ctx.source_device, dtype=ctx.source_type)
+
 
 class Clone(Function):
     @staticmethod
@@ -237,6 +281,34 @@ class Fold2D(Function):
     Subscriptor
 """
 
+class IndexedRead(Function):
+    @classmethod
+    def dispatch(cls, x, index, dim, mode):
+        if not isinstance(index, Tensor):
+            raise TypeError("index must be a Tensor")
+        # Only the source values participate in autograd. Legacy floating
+        # index tensors may carry requires_grad from their constructor.
+        if x.requires_grad and is_grad_enabled():
+            return cls().apply(x, index._impl, dim, mode)
+        return cls.forward(None, x, index._impl, dim, mode)
+
+    @staticmethod
+    def forward(ctx, x, index, dim, mode):
+        out, ids = cp.indexed_read(x._impl, index, dim, mode)
+        if ctx is not None:
+            ctx.shape = x.shape
+            ctx.ids = ids
+            ctx.dtype = x.dtype
+            ctx.dim = dim
+            ctx.mode = mode
+        return Tensor(out, requires_grad=False)
+
+    @staticmethod
+    def backward(ctx, grad):
+        dx = cp.indexed_backward(grad._impl, ctx.ids, ctx.shape, ctx.dim, ctx.mode)
+        return Tensor(dx, dtype=ctx.dtype, requires_grad=False)
+
+
 class Subscriptor(Function):
     @staticmethod
     def forward(ctx: Context, input: Tensor, index_or_slice: Union[int, slice, List[int], List[slice]]):
@@ -247,7 +319,7 @@ class Subscriptor(Function):
     
     @staticmethod
     def backward(ctx: Context, grad_output: Tensor):
-        grad_input = zeros(ctx.input_shape)
+        grad_input = zeros(ctx.input_shape, dtype=grad_output.dtype, device=grad_output.device)
         grad_input[ctx.index_or_slice].copy_(grad_output)
         return grad_input, None
     
@@ -288,6 +360,13 @@ def reduce_broadcast(grad_output: Tensor, input_shape: List[int], output_shape: 
   ]
 
   grad_input = grad_output
+  if (grad_output.is_cuda and len(reduce_dims) > 1 and grad_output.is_contiguous()
+          and reduce_dims == list(range(len(reduce_dims)))):
+      # Reduce all leading broadcast axes in a single pass, with one final
+      # conversion from the accumulator to the gradient storage dtype.
+      rows = math.prod(output_shape[:len(reduce_dims)])
+      cols = math.prod(output_shape[len(reduce_dims):])
+      return grad_output.view([rows, cols]).sum(0).reshape(input_shape)
   for dim in reduce_dims:
       grad_input = grad_input.sum(dim, keepdims=True)
 
@@ -302,6 +381,8 @@ def binary_op_forward_wrapper(forward_impl):
   # call forward_impl
   def wrapped_forward(ctx: Context, input1: Tensor, input2: Tensor):
       ctx.input_shapes = [list(input1.shape), list(input2.shape)]
+      ctx.needs_grad = (input1.requires_grad, input2.requires_grad)
+      ctx.input_specs = ((input1.device, input1.dtype), (input2.device, input2.dtype))
       output = forward_impl(ctx, input1, input2)
       ctx.output_shape = list(output.shape)
       return output
@@ -314,10 +395,18 @@ def binary_op_backward_wrapper(backward_impl):
   # call reduce_broadcast to get grad_inputs
   def wrapped_backward(ctx: Context, grad_output: Tensor):
       grad_inputs = wrap_tuple(backward_impl(ctx, grad_output))
-      return tuple(
-          reduce_broadcast(grad_input, input_shape, ctx.output_shape)
-          for grad_input, input_shape in zip(grad_inputs, ctx.input_shapes)
-      )
+      results = []
+      for grad, shape, needed, spec in zip(grad_inputs, ctx.input_shapes, ctx.needs_grad, ctx.input_specs):
+          if not needed:
+              results.append(None)
+              continue
+          if shape != ctx.output_shape:
+              grad = reduce_broadcast(grad, shape, ctx.output_shape)
+          device, dtype = spec
+          if grad.device != device or grad.dtype != dtype:
+              grad = grad.to(device, dtype=dtype)
+          results.append(grad)
+      return tuple(results)
 
   return wrapped_backward
 
@@ -341,7 +430,7 @@ class Sub(Function):
     @staticmethod
     @binary_op_backward_wrapper
     def backward(ctx: Context, grad_output: Tensor):
-        return grad_output, -grad_output
+        return grad_output, -grad_output if ctx.needs_grad[1] else None
     
 class Mul(Function):
     @staticmethod
@@ -354,7 +443,8 @@ class Mul(Function):
     @binary_op_backward_wrapper
     def backward(ctx, grad_output):
         input1, input2 = ctx.get_saved_tensors()
-        return grad_output * input2, grad_output * input1
+        return (grad_output * input2 if ctx.needs_grad[0] else None,
+                grad_output * input1 if ctx.needs_grad[1] else None)
     
 class Div(Function):
     @staticmethod
@@ -367,8 +457,8 @@ class Div(Function):
     @binary_op_backward_wrapper
     def backward(ctx, grad_output):
         input1, input2 = ctx.get_saved_tensors()
-        grad_input1 = grad_output / input2
-        grad_input2 = -grad_output * input1 / input2.pow(2)
+        grad_input1 = grad_output / input2 if ctx.needs_grad[0] else None
+        grad_input2 = -grad_output * input1 / input2.pow(2) if ctx.needs_grad[1] else None
         return grad_input1, grad_input2
     
 class Sign(Function):
@@ -423,6 +513,8 @@ class Tanh(Function):
     @staticmethod
     def backward(ctx: Context, grad_output: Tensor):
         output, = ctx.get_saved_tensors()
+        if output.is_cuda:
+            return Tensor(cp.cuda_tanh_backward(output._impl, grad_output._impl), requires_grad=False)
         return grad_output * (1 - output.pow(2))
 
 class Clamp(Function):
@@ -522,30 +614,35 @@ class MatMul(Function):
         else:
             grad_output_matrix = grad_output
 
-        grad_input1 = grad_output_matrix.matmul(
-            input2_matrix.transpose(-1, -2)
-        )
-        grad_input2 = input1_matrix.transpose(-1, -2).matmul(
-            grad_output_matrix
-        )
+        # Shared weights across a batch: reduce over batch and sequence
+        # directly in GEMM instead of allocating [batch, in, out].
+        if input1.dim() >= 2 and input2.dim() == 2:
+            dx = dw = None
+            rows = math.prod(input1.shape[:-1])
+            if input1.requires_grad:
+                dx = grad_output.matmul(input2.transpose(-1, -2))
+            if input2.requires_grad:
+                x = input1.reshape([rows, input1.shape[-1]])
+                dy = grad_output.reshape([rows, input2.shape[-1]])
+                # Linear stores [out, in]. Produce its gradient in that
+                # physical order so the subsequent transpose is a free view.
+                if input2.stride()[0] == 1:
+                    dw = dy.transpose(0, 1).matmul(x).transpose(0, 1)
+                else:
+                    dw = x.transpose(0, 1).matmul(dy)
+            return dx, dw
 
-        grad_input1 = reduce_broadcast(
-            grad_input1,
-            input1_matrix.shape,
-            grad_input1.shape,
-            end_dim=2,
-        )
-        grad_input2 = reduce_broadcast(
-            grad_input2,
-            input2_matrix.shape,
-            grad_input2.shape,
-            end_dim=2,
-        )
-
-        if ctx.input1_was_vector:
-            grad_input1 = grad_input1.reshape(input1.shape)
-        if ctx.input2_was_vector:
-            grad_input2 = grad_input2.reshape(input2.shape)
+        grad_input1 = grad_input2 = None
+        if input1.requires_grad:
+            grad_input1 = grad_output_matrix.matmul(input2_matrix.transpose(-1, -2))
+            grad_input1 = reduce_broadcast(grad_input1, input1_matrix.shape, grad_input1.shape, end_dim=2)
+            if ctx.input1_was_vector:
+                grad_input1 = grad_input1.reshape(input1.shape)
+        if input2.requires_grad:
+            grad_input2 = input1_matrix.transpose(-1, -2).matmul(grad_output_matrix)
+            grad_input2 = reduce_broadcast(grad_input2, input2_matrix.shape, grad_input2.shape, end_dim=2)
+            if ctx.input2_was_vector:
+                grad_input2 = grad_input2.reshape(input2.shape)
 
         return grad_input1, grad_input2
 
@@ -624,7 +721,10 @@ class Max(Function):
             grad_output = grad_output.unsqueeze(ctx.dim)
             indices = indices.unsqueeze(ctx.dim)
 
-        grad_input = zeros(ctx.input_shape)
+        if indices.is_cuda:
+            return Tensor(cp.cuda_max_backward(ctx.input_shape, ctx.dim, indices._impl, grad_output._impl),
+                          requires_grad=False)
+        grad_input = zeros(ctx.input_shape, dtype=grad_output.dtype, device=grad_output.device)
         grad_input.scatter_(ctx.dim, indices, grad_output)
         return grad_input
     
@@ -640,6 +740,8 @@ class Softmax(Function):
     def backward(ctx, grad_output):
         s, = ctx.get_saved_tensors()
 
+        if s.is_cuda:
+            return Tensor(cp.cuda_softmax_backward(s._impl, grad_output._impl, ctx.dim), requires_grad=False)
         weighted_sum = (grad_output * s).sum(
             ctx.dim,
             keepdims=True,
@@ -667,10 +769,9 @@ class Mean(Function):
     def backward(ctx: Context, grad_output: Tensor):
         if not ctx.keepdims:
             grad_output = grad_output.unsqueeze(ctx.dim)
-        return (
-            grad_output.broadcast_to(ctx.input_shape)
-            / ctx.reduction_size
-        )
+        if grad_output.is_cuda:
+            return (grad_output / ctx.reduction_size).broadcast_to(ctx.input_shape)
+        return grad_output.broadcast_to(ctx.input_shape) / ctx.reduction_size
 
 
 class Var(Function):
@@ -775,7 +876,7 @@ class Narrow(Function):
         dim = ctx.dim
         start = ctx.start 
         length = ctx.length
-        grad_input = zeros(input_shape)
+        grad_input = zeros(input_shape, dtype=grad_output.dtype, device=grad_output.device)
         grad_input.narrow(dim, start, length).copy_(grad_output)
         return grad_input
 
@@ -888,3 +989,9 @@ class Broadcast(Function):
                 ctx.input_shapes,
             )
         )
+
+
+# Exact types only. User subclasses can override either side of a derivative.
+_NATIVE = frozenset((Add, Sub, Mul, Div, Neg, MatMul, Tanh, Exp, Log, Sqrt, Pow,
+                     Transpose, View, Reshape, Clone, Contiguous, Squeeze, Unsqueeze,
+                     BroadcastTo, Sum, Mean, Softmax, IndexedRead, Cast))

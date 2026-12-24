@@ -1,0 +1,64 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1120" height="588" viewBox="0 0 1120 588" role="img" aria-labelledby="title desc">
+<title id="title">GPT-2 Small training on one RTX 4090</title>
+<desc id="desc">BF16 AdamW throughput, validation loss by elapsed time, and historical SGD step timings. Full tables and protocol are in the Phase 7 report.</desc>
+<rect width="1120" height="588" fill="#fff"/>
+<g font-family="Arial, Helvetica, sans-serif" style="font-variant-numeric:tabular-nums">
+<text x="40" y="37" font-size="13" font-weight="700" fill="#007968" text-anchor="start">LITETORCH     /     SINGLE GPU TRAINING</text>
+<text x="40" y="79" font-size="33" font-weight="700" fill="#102840" text-anchor="start">GPT-2 Small  ·  BF16 AdamW</text>
+<text x="1080" y="51" font-size="16" font-weight="600" fill="#102840" text-anchor="end">RTX 4090     /     124.4M parameters     /     1 × 1,024</text>
+<text x="1080" y="78" font-size="15" font-weight="400" fill="#486078" text-anchor="end">Tiny Shakespeare bytes     ·     3,000 updates     ·     three seeds</text>
+<line x1="40" y1="104" x2="1080" y2="104" stroke="#dce4ee" />
+<text x="40" y="142" font-size="21" font-weight="700" fill="#102840" text-anchor="start">Steady training throughput</text>
+<text x="40" y="167" font-size="14" font-weight="400" fill="#486078" text-anchor="start">Training tokens/s after the first 20 updates</text>
+<text x="556" y="142" font-size="21" font-weight="700" fill="#102840" text-anchor="start">Validation loss by elapsed time</text>
+<text x="556" y="167" font-size="14" font-weight="400" fill="#486078" text-anchor="start">From step 500 onward, including startup and evaluation</text>
+<line x1="609" y1="387.0" x2="1062" y2="387.0" stroke="#dce4ee" />
+<text x="597" y="392.0" font-size="14" font-weight="400" fill="#486078" text-anchor="end">2.2</text>
+<line x1="609" y1="341.75" x2="1062" y2="341.75" stroke="#dce4ee" />
+<text x="597" y="346.75" font-size="14" font-weight="400" fill="#486078" text-anchor="end">2.3</text>
+<line x1="609" y1="296.5" x2="1062" y2="296.5" stroke="#dce4ee" />
+<text x="597" y="301.5" font-size="14" font-weight="400" fill="#486078" text-anchor="end">2.4</text>
+<line x1="609" y1="251.25" x2="1062" y2="251.25" stroke="#dce4ee" />
+<text x="597" y="256.25" font-size="14" font-weight="400" fill="#486078" text-anchor="end">2.5</text>
+<line x1="609" y1="206.0" x2="1062" y2="206.0" stroke="#dce4ee" />
+<text x="597" y="211.0" font-size="14" font-weight="400" fill="#486078" text-anchor="end">2.6</text>
+<text x="609.0" y="410" font-size="14" font-weight="400" fill="#486078" text-anchor="middle">0 s</text>
+<text x="722.25" y="410" font-size="14" font-weight="400" fill="#486078" text-anchor="middle">20 s</text>
+<text x="835.5" y="410" font-size="14" font-weight="400" fill="#486078" text-anchor="middle">40 s</text>
+<text x="948.75" y="410" font-size="14" font-weight="400" fill="#486078" text-anchor="middle">60 s</text>
+<text x="1062.0" y="410" font-size="14" font-weight="400" fill="#486078" text-anchor="middle">80 s</text>
+<polyline points="658.09,245.32 667.78,245.73 677.4,244.01 687.03,247.86 696.71,250.44 706.34,254.01 715.96,254.28 725.59,253.83 735.27,258.85 744.9,260.71 754.53,260.25 764.15,259.53 773.84,261.61 783.46,261.57 793.09,269.76 802.77,271.84 812.4,266.59 822.02,271.02 831.71,278.49 841.33,285.78 851.02,288.76 860.64,299.94 870.27,310.75 879.95,313.7 889.58,338.08 899.26,346.86" fill="none" stroke="#007968" stroke-width="2.7" stroke-linejoin="round" />
+<circle cx="899.26" cy="346.86" r="4" fill="#007968"/>
+<line x1="40" y1="216" x2="67" y2="216" stroke="#007968" stroke-width="3" />
+<text x="78" y="221" font-size="16" font-weight="600" fill="#102840" text-anchor="start">LiteTorch</text>
+<text x="473" y="221" font-size="18" font-weight="700" fill="#007968" text-anchor="end">62,663</text>
+<rect x="40" y="233" width="433" height="14" rx="3" fill="#eef2f6"/>
+<rect x="40" y="233" width="433.0" height="14" rx="3" fill="#007968"/>
+<polyline points="783.74,245.23 793.88,245.64 804.02,244.1 814.15,247.81 824.29,250.48 834.42,253.96 844.5,254.24 854.64,253.74 864.78,258.63 874.85,260.48 884.93,259.94 895.01,259.67 905.15,260.75 915.23,261.57 925.31,269.3 935.39,271.52 945.52,267.22 955.6,272.38 965.68,277.99 975.82,287.9 985.9,288.4 995.98,300.03 1006.11,312.16 1016.19,317.95 1026.33,342.97 1036.41,345.69" fill="none" stroke="#4657bc" stroke-width="2.7" stroke-linejoin="round" stroke-dasharray="8 4"/>
+<circle cx="1036.41" cy="345.69" r="4" fill="#4657bc"/>
+<line x1="40" y1="290" x2="67" y2="290" stroke="#4657bc" stroke-width="3" stroke-dasharray="8 4"/>
+<text x="78" y="295" font-size="16" font-weight="600" fill="#102840" text-anchor="start">PyTorch compile</text>
+<text x="473" y="295" font-size="18" font-weight="700" fill="#4657bc" text-anchor="end">59,782</text>
+<rect x="40" y="307" width="433" height="14" rx="3" fill="#eef2f6"/>
+<rect x="40" y="307" width="413.09" height="14" rx="3" fill="#4657bc"/>
+<polyline points="686.12,245.37 700.68,245.68 715.06,244.06 729.67,247.86 745.58,250.44 760.13,253.96 774.46,254.37 788.61,253.69 802.94,258.22 817.78,260.75 833.18,259.85 849.66,259.89 865.74,261.57 880.35,261.11 894.9,268.9 909.28,272.16 923.84,267.68 938.27,269.98 952.83,277.9 967.21,286.41 981.99,287.13 996.32,302.7 1010.7,313.74 1025.08,316.64 1040.2,339.4 1054.64,346.73" fill="none" stroke="#b9591e" stroke-width="2.7" stroke-linejoin="round" stroke-dasharray="3 3"/>
+<circle cx="1054.64" cy="346.73" r="4" fill="#b9591e"/>
+<line x1="40" y1="364" x2="67" y2="364" stroke="#b9591e" stroke-width="3" stroke-dasharray="3 3"/>
+<text x="78" y="369" font-size="16" font-weight="600" fill="#102840" text-anchor="start">PyTorch eager</text>
+<text x="473" y="369" font-size="18" font-weight="700" fill="#b9591e" text-anchor="end">40,343</text>
+<rect x="40" y="381" width="433" height="14" rx="3" fill="#eef2f6"/>
+<rect x="40" y="381" width="278.77" height="14" rx="3" fill="#b9591e"/>
+<line x1="40" y1="443" x2="1080" y2="443" stroke="#dce4ee" />
+<text x="40" y="477" font-size="18" font-weight="700" fill="#102840" text-anchor="start">Earlier SGD benchmarks</text>
+<text x="40" y="503" font-size="14" font-weight="400" fill="#486078" text-anchor="start">Fixed input, p50 ms per step</text>
+<text x="335" y="476" font-size="14" font-weight="600" fill="#486078" text-anchor="start">Phase 4</text>
+<text x="335" y="511" font-size="25" font-weight="700" fill="#102840" text-anchor="start">21.74 ms</text>
+<line x1="335" y1="529" x2="545" y2="529" stroke="#7591ae" stroke-width="6"/>
+<text x="585" y="476" font-size="14" font-weight="600" fill="#486078" text-anchor="start">Phase 5</text>
+<text x="585" y="511" font-size="25" font-weight="700" fill="#102840" text-anchor="start">15.89 ms</text>
+<line x1="585" y1="529" x2="738" y2="529" stroke="#7591ae" stroke-width="6"/>
+<text x="835" y="476" font-size="14" font-weight="600" fill="#486078" text-anchor="start">Phase 6</text>
+<text x="835" y="511" font-size="25" font-weight="700" fill="#102840" text-anchor="start">13.02 ms</text>
+<line x1="835" y1="529" x2="961" y2="529" stroke="#7591ae" stroke-width="6"/>
+<text x="40" y="568" font-size="14" font-weight="400" fill="#486078" text-anchor="start">AdamW charts use medians across seeds. Each compile run starts with empty compiler caches.</text>
+</g></svg>
